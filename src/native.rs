@@ -831,6 +831,12 @@ impl Window {
         }
     }
 
+    /// 岛体压在任务栏上时，任务栏被激活会排到置顶层顶端；重新抬一次让岛体回到它上方。
+    pub fn raise_above_taskbar(&mut self) {
+        unsafe { let _=SetWindowPos(self.hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE); }
+        if let Layering::Active(layered)=&mut self.layering {layered.sync(self.hwnd,true);}
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>) -> Option<Self> {
         let RawWindowHandle::Win32(handle) = cc.window_handle().ok()?.as_raw() else { return None };
         let hwnd = HWND(handle.hwnd.get() as *mut _);

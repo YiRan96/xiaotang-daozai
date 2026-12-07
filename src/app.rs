@@ -3048,6 +3048,27 @@ impl App {
         let clip = panel.intersect(win);
         let base = Card::new(ui, origin, clip);
         self.cursor_local = env.cursor.map(|p| base.to_local(p));
+        // 岛体边缘可拿起拖动：收起时不用先展开找日期区域，展开时按住顶栏空白也直接移动。
+        // 底部停靠时岛体贴着屏幕下沿，按住下沿这一条抓起最自然；展开后顶栏也保留拖动。
+        // 图标、按钮等控件在本帧后续注册，命中优先级更高，点击仍归它们。
+        if !self.side() && !self.is_editing() && !env.fullscreen_hidden && self.position_drag.is_none()
+            && !(minimal_strip && !self.open) {
+            let top_strip=Rect::from_min_size(panel.min,Vec2::new(panel.width(),thickness));
+            let mut strips=vec![top_strip];
+            if self.dock()==model::Dock::Bottom {
+                // 收起时上下两条是同一块；展开后下沿要单独登记。
+                let bottom_strip=Rect::from_min_size(Pos2::new(panel.left(),panel.bottom()-thickness),Vec2::new(panel.width(),thickness));
+                strips=if self.open {vec![bottom_strip,top_strip]}else{vec![bottom_strip]};
+            }
+            for (index,strip) in strips.into_iter().enumerate() {
+                let strip=strip.intersect(ui.max_rect());
+                let response=ui.interact(strip,egui::Id::new(("island-position-strip",index)),egui::Sense::click_and_drag());
+                let held=response.is_pointer_button_down_on() && ui.input(|i|i.pointer.primary_down() && i.pointer.press_start_time().is_some_and(|at|i.time-at>=LIFT_HOLD));
+                if response.drag_started_by(egui::PointerButton::Primary) || held {
+                    if let (Some(start),Some(screen))=(ui.input(|i|i.pointer.press_origin()),env.screen) {self.start_position_drag(start,screen);}
+                }
+            }
+        }
 
         let mut top_bar_notice=None;
         let banner=!self.compact_notices()&&self.notice.is_some()&&!self.open;
@@ -3872,8 +3893,8 @@ impl App {
                 let target=crate::display_layout::drag_target(&self.displays,active,point,zoom);
                 crossed=target.id!=active.id;
                 let scale=target.scale(zoom);
-                let b=target.dock_bounds(self.dock(),self.settings.avoids_top_bar());
-                if self.dock()!=model::Dock::Bottom {bottom_inset=(b.bottom-target.bottom_edge()) as f32/scale;}
+                let b=target.dock_bounds(self.dock(),self.settings.avoids_top_bar(),self.settings.bottom_over_taskbar);
+                if self.dock()!=model::Dock::Bottom {bottom_inset=(b.bottom-target.bottom_edge(self.settings.bottom_over_taskbar)) as f32/scale;}
                 geometry=Some((Vec2::new((point.0-b.left) as f32,(point.1-b.top) as f32)/scale,
                     Vec2::new((b.right-b.left) as f32,(b.bottom-b.top) as f32)/scale));
                 seam=self.displays.iter().filter(|d|d.id!=target.id)

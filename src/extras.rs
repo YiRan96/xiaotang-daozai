@@ -2788,7 +2788,10 @@ impl App {
                             let offset=self.settings.island_offset;
                             let (less,more)=if side{(crate::tr!("偏上", "Up"),crate::tr!("偏下", "Down"))}else{(crate::tr!("偏左", "Left"),crate::tr!("偏右", "Right"))};
                             let position=match offset {0=>crate::tr!("居中", "Centered").to_string(),o if o<0=>format!("{less} {}%",-o),o=>format!("{more} {o}%")};
-                            settings_hint(ui,&crate::tr!("当前：{position}。也可以展开后按住日期时间直接拖动。", "Position: {position}. Drag the date and time in the expanded view to move the island.";));
+                            settings_hint(ui,&crate::tr!("当前：{position}。按住岛体顶部（收起或展开都可以）即可拖动。", "Position: {position}. Hold the top of the island (collapsed or expanded) to drag it.";));
+                            if self.settings.dock==crate::model::Dock::Bottom {
+                                setting_row(ui,crate::tr!("贴底显示", "Bottom Edge"),crate::tr!("压住任务栏，贴着屏幕最底边显示","Overlap the taskbar and use the physical bottom edge of the screen"),&mut self.settings.bottom_over_taskbar);
+                            }
                             ui.separator();
                             setting_row(ui,crate::tr!("顶栏适配", "Top Bar"),crate::tr!("顶部有菜单栏或任务栏时使用", "Use when a menu bar or taskbar is docked at the top"),&mut self.settings.avoid_top_bar);
                             if self.settings.avoid_top_bar {

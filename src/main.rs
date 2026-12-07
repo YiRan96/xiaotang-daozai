@@ -728,9 +728,10 @@ impl eframe::App for Shell {
         }
         mark!("帧间隔等待");
         #[cfg(windows)]
-        let bounds=display.map(|d|d.dock_bounds(self.app.settings.dock,self.app.settings.avoids_top_bar()));
+        let bounds=display.map(|d|d.dock_bounds(self.app.settings.dock,self.app.settings.avoids_top_bar(),self.app.settings.bottom_over_taskbar));
         #[cfg(windows)]
-        if self.app.settings.dock==daozai::model::Dock::Bottom && display.is_some_and(|d|d.auto_bottom!=0) && !self.hidden {
+        if self.app.settings.dock==daozai::model::Dock::Bottom && !self.app.settings.bottom_over_taskbar
+            && display.is_some_and(|d|d.auto_bottom!=0) && !self.hidden {
             ctx.request_repaint_after(Duration::from_millis(32));
         }
         #[cfg(windows)]
@@ -1021,7 +1022,7 @@ impl eframe::App for Shell {
             if shift!=self.oled_shift {
                 self.oled_shift=shift;
                 let display=daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id);
-                if display.is_some_and(|d|self.native.as_mut().is_some_and(|w|w.place_on_display(ctx.pixels_per_point(),d.dock_bounds(self.app.settings.dock,self.app.settings.avoids_top_bar()),self.app.placement_offset(),self.app.settings.dock,shift,self.horizontal_width))) {
+                if display.is_some_and(|d|self.native.as_mut().is_some_and(|w|w.place_on_display(ctx.pixels_per_point(),d.dock_bounds(self.app.settings.dock,self.app.settings.avoids_top_bar(),self.app.settings.bottom_over_taskbar),self.app.placement_offset(),self.app.settings.dock,shift,self.horizontal_width))) {
                     self.placement_key.4=shift;
                 }
                 ctx.request_repaint();
@@ -1142,6 +1143,11 @@ impl eframe::App for Shell {
                     let notice=out.top_bar_notice.filter(|_|!on_top).map(|rect|(rect,ppp));
                     native.keep_above_top_bar(display.bounds,notice);
                 }
+            }
+            // 压在任务栏上的岛体：任务栏被激活或岛体展开后重新抬到置顶层顶端。
+            if !self.hidden && self.app.settings.dock==daozai::model::Dock::Bottom
+                && self.app.settings.bottom_over_taskbar && (foreground_changed || out.expanded) {
+                native.raise_above_taskbar();
             }
         }
         #[cfg(all(windows, feature = "sdk-material"))]
