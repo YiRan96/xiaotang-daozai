@@ -798,8 +798,11 @@ impl App {
         }
         ring(c,a,snapshot,103.0,105.0,70.0,colors);
         let raw_plan=snapshot.map(|s|s.plan.as_str()).unwrap_or_default();let plan=match raw_plan{"pro"|"prolite"|"pro_lite"=>"Pro","plus"=>"Plus","free"=>"Free","team"|"business"=>"Business","enterprise"=>"Enterprise",other=>other};let label=if a.provider==Provider::Claude{crate::tr!("Claude · 本地记录", "Claude · Local record").into()}else if plan.is_empty(){a.provider.display_name().to_owned()}else{format!("{} · {}",a.provider.display_name(),plan)};
-        c.text(157.0,64.0,&c.fit(&label,12.0,W::Semibold,145.0),12.0,W::Semibold,theme::WHITE,H::Left);
-        usage_spark(c,&self.quota,&a.id,300.0,70.0,55.0,9.0,colors[0]);
+        let title=c.fit(&label,12.0,W::Semibold,145.0);
+        c.text(157.0,64.0,&title,12.0,W::Semibold,theme::WHITE,H::Left);
+        // 走势放在账号名与「剩余」之间：下方数字要占满整行，纵向没有空间。
+        let title_end=157.0+c.text_w(&title,12.0,W::Semibold)+8.0;
+        if title_end<268.0{usage_spark(c,&self.quota,&a.id,title_end,56.0,292.0-title_end,10.0,colors[0]);}
         if let Some(s)=snapshot{
             let windows=s.rings();let now=chrono::Local::now();
             if windows.len()==1{
@@ -1235,32 +1238,35 @@ fn usage_stats(ui:&mut egui::Ui,state:&State,account:&Account,color:Color32){
         ui.spacing_mut().item_spacing.x=8.0;
         for (label,value) in [(crate::tr!("今日", "Today"),summary.today),(crate::tr!("近 7 天", "Last 7 days"),summary.week),(crate::tr!("近 30 天", "Last 30 days"),summary.month)]{
             ui.allocate_ui_with_layout(egui::vec2(cell,38.0),egui::Layout::top_down(egui::Align::Min),|ui|{
+                ui.set_min_width(cell-8.0);
                 ui.label(egui::RichText::new(label).size(10.5).color(ui.visuals().weak_text_color()));
                 ui.label(egui::RichText::new(summary.text(value)).size(16.0).strong());
             });
         }
     });
     let width=ui.available_width().max(120.0);
-    let (rect,response)=ui.allocate_exact_size(egui::vec2(width,56.0),egui::Sense::hover());
+    let (rect,response)=ui.allocate_exact_size(egui::vec2(width,64.0),egui::Sense::hover());
+    // 柱子落在基线上，基线下方留给日期，避免和说明文字挤在一起。
+    let baseline=rect.bottom()-16.0;
+    let height=baseline-rect.top()-2.0;
     let track=ui.visuals().weak_text_color().gamma_multiply(0.18);
     let painter=ui.painter();
-    painter.rect_filled(egui::Rect::from_min_size(egui::pos2(rect.left(),rect.bottom()-3.0),egui::vec2(rect.width(),1.0)),0.0,track);
+    painter.rect_filled(egui::Rect::from_min_size(egui::pos2(rect.left(),baseline),egui::vec2(rect.width(),1.0)),0.0,track);
     let slot=rect.width()/summary.points.len() as f32;
     let peak=summary.points.iter().map(|(_,value)|*value).fold(0.0f64,f64::max);
-    let height=rect.height()-14.0;
     for (index,(_,value)) in summary.points.iter().enumerate(){
         let today=index+1==summary.points.len();
         let filled=if peak>0.0{((value/peak) as f32*height).max(1.0)}else{1.0};
         let bar=(slot-2.0).max(1.0);
         let bar_color=if today{color}else{color.gamma_multiply(0.5)};
         let x=rect.left()+index as f32*slot;
-        painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x,rect.bottom()-3.0-filled),egui::vec2(bar,filled)),1.0,bar_color);
+        painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x,baseline-filled),egui::vec2(bar,filled)),1.0,bar_color);
     }
-    let labels=ui.painter().layout_no_wrap(summary.points.first().map(|(date,_)|date.clone()).unwrap_or_default(),egui::FontId::proportional(9.5),ui.visuals().weak_text_color());
-    let start=egui::pos2(rect.left(),rect.bottom());
-    let end=ui.painter().layout_no_wrap(crate::tr!("今天", "Today").to_string(),egui::FontId::proportional(9.5),ui.visuals().weak_text_color());
-    ui.painter().galley(start,labels,ui.visuals().weak_text_color());
-    ui.painter().galley(egui::pos2(rect.right()-end.size().x,rect.bottom()),end,ui.visuals().weak_text_color());
+    let weak=ui.visuals().weak_text_color();
+    if let Some((date,_))=summary.points.first(){
+        painter.text(egui::pos2(rect.left(),baseline+3.0),egui::Align2::LEFT_TOP,date.get(5..).unwrap_or(date),egui::FontId::proportional(9.5),weak);
+    }
+    painter.text(egui::pos2(rect.right(),baseline+3.0),egui::Align2::RIGHT_TOP,crate::tr!("今天", "Today"),egui::FontId::proportional(9.5),weak);
     let tooltip=match summary.peak(){
         Some((date,value))=>crate::tr!("近 30 天每日耗费\n今日 {}\n最高 {} {}", "Daily spend, last 30 days\nToday {}\nPeak {} {}";summary.text(summary.today),summary.text(value),date),
         None=>crate::tr!("近 30 天每日耗费", "Daily spend, last 30 days").into(),

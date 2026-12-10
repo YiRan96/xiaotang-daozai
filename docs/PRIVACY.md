@@ -42,6 +42,8 @@ Windows 下的工作日历连接使用系统 TLS 和证书信任库，保留证�
 
 GLM Coding Plan 使用你在岛仔里填写的套餐 API Key，保存在 Windows 凭据管理器。旧的 ZCode 本机登录连接需在 AI 额度设置中重新连接。
 
+每日耗费统计保存在 `ai-quota-history.json`：只有账号 ID、指标名称、本地日期和折算出的用量增量，不含凭据、提示词或对话内容，保留 90 天并在移除账号时一并删除。订阅类服务没有账单金额，这里记录的是额度使用率折算值；Claude 桌面版会读取本机 `plan-usage-history.json` 回填历史，只取已绑定该账号组织的采样。
+
 ## 反馈安全问题
 
 请使用仓库的私密漏洞报告入口，见 [SECURITY.md](../SECURITY.md)。普通 UI 问题可以开公开 Issue，但请先去除敏感信息。

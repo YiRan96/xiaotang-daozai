@@ -9862,6 +9862,80 @@ fn shoot_feature(h:&mut H,raster:&mut crate::preview_raster::Raster,dest:&std::p
     }
 }
 
+/// 运行：设置 DAOZAI_USAGE_PREVIEW_DIR 后执行 `cargo test quota_usage_preview -- --ignored`。
+#[test]
+#[ignore="按需导出额度页每日耗费走势的实际画面：DAOZAI_USAGE_PREVIEW_DIR=目录"]
+fn quota_usage_preview(){
+    use crate::quota::{Provider,Snapshot,Window};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_USAGE_PREVIEW_DIR").expect("需指定预览目录"));std::fs::create_dir_all(&dest).unwrap();
+    let mut h=H::new();h.quota_accounts(1);h.app.settings.show_page_shortcuts=false;
+    let account=h.app.quota.config.accounts[0].clone();
+    let today=chrono::Local::now().date_naive();
+    let at=|offset:i64,hour:u32|chrono::DateTime::from_timestamp(today.and_hms_opt(0,0,0).unwrap().and_utc().timestamp()-offset*86400+hour as i64*3600,0).unwrap().with_timezone(&chrono::Local);
+    let snapshot=|used:f32|Snapshot{at:0,windows:vec![Window{label:"本周".into(),seconds:Some(604800),remaining:100.0-used,reset:None,amount:None}],..Default::default()};
+    // 造一个月用量：早晚各采样一次，周末高、周中低。
+    for offset in (0..30).rev(){
+        let day=today-chrono::Duration::days(offset);
+        let weekday=chrono::Datelike::weekday(&day).num_days_from_monday();
+        let base=if weekday>=5{34.0}else{12.0};
+        let wave=(offset%5) as f32*3.0;
+        h.app.quota.usage.record(&account,&snapshot(10.0),at(offset,8));
+        h.app.quota.usage.record(&account,&snapshot(base+wave),at(offset,20));
+    }
+    h.app.quota_event(crate::quota::Event{id:account.id.clone(),result:Ok(Snapshot{at:chrono::Utc::now().timestamp(),windows:vec![Window{label:"5 小时".into(),seconds:Some(18000),remaining:72.0,reset:None,amount:None},Window{label:"本周".into(),seconds:Some(604800),remaining:44.0,reset:None,amount:None}],..Default::default()})});
+    let _=Provider::Codex;
+    h.app.show_page(6);
+    let mut raster=feature_raster();
+    shoot_feature(&mut h,&mut raster,&dest,"quota-usage",90,Some(H::local(200.0,120.0)),"2026-12-10");
+}
+
+/// 运行：设置 DAOZAI_USAGE_PREVIEW_DIR 后执行 `cargo test quota_usage_settings_preview -- --ignored`。
+#[test]
+#[ignore="按需导出额度设置页用量统计的实际画面：DAOZAI_USAGE_PREVIEW_DIR=目录"]
+fn quota_usage_settings_preview(){
+    use crate::quota::{Snapshot,Window};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_USAGE_PREVIEW_DIR").expect("需指定预览目录"));
+    std::fs::create_dir_all(&dest).unwrap();
+    let (w,hgt,scale)=(690.0f32,900.0f32,1.5f32);
+    let mut h=H::new();h.app.open_settings();h.ctx.set_embed_viewports(false);h.quota_accounts(1);
+    let account=h.app.quota.config.accounts[0].clone();
+    let today=chrono::Local::now().date_naive();
+    let at=|offset:i64,hour:u32|chrono::DateTime::from_timestamp(today.and_hms_opt(0,0,0).unwrap().and_utc().timestamp()-offset*86400+hour as i64*3600,0).unwrap().with_timezone(&chrono::Local);
+    let snapshot=|used:f32|Snapshot{at:0,windows:vec![Window{label:"本周".into(),seconds:Some(604800),remaining:100.0-used,reset:None,amount:None}],..Default::default()};
+    for offset in (0..30).rev(){
+        let day=today-chrono::Duration::days(offset);
+        let base=if chrono::Datelike::weekday(&day).num_days_from_monday()>=5{34.0}else{12.0};
+        h.app.quota.usage.record(&account,&snapshot(10.0),at(offset,8));
+        h.app.quota.usage.record(&account,&snapshot(base+(offset%5) as f32*3.0),at(offset,20));
+    }
+    h.app.quota.detail_account=Some(account.id.clone());
+    h.app.settings_tab=11;
+    let output=std::sync::Arc::new(std::sync::Mutex::new(None));let capture=output.clone();
+    egui::Context::set_immediate_viewport_renderer(move|ctx,mut viewport|{
+        let id=viewport.ids.this;
+        let raw=egui::RawInput{viewport_id:id,screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(w,hgt))),
+            viewports:std::iter::once((id,egui::ViewportInfo{native_pixels_per_point:Some(scale),..Default::default()})).collect(),..Default::default()};
+        *capture.lock().unwrap()=Some(ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx)));
+    });
+    let mut raster=crate::preview_raster::Raster::new((w*scale) as usize,(hgt*scale) as usize);
+    for frame in 0..4 {
+        let root=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));
+        raster.update_textures(&root.textures_delta);
+        let child=output.lock().unwrap().take().unwrap();
+        raster.update_textures(&child.textures_delta);
+        if frame==3 {
+            raster.buf.fill([0.08,0.08,0.09,1.0]);
+            raster.draw(&h.ctx.tessellate(child.shapes,child.pixels_per_point),child.pixels_per_point);
+            let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);
+            let image=image::RgbaImage::from_raw((w*scale) as u32,(hgt*scale) as u32,rgba).unwrap();
+            image.save(dest.join("settings-quota-usage.png")).unwrap();
+        }
+        raster.free_textures(&child.textures_delta);
+    }
+}
+
 #[test]
 #[ignore="按需导出每周待办与剪贴板的实际画面"]
 fn feature_gallery(){
