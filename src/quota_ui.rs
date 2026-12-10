@@ -526,18 +526,35 @@ impl App {
         if !self.quota.config.enabled || !self.quota.config.compact || !self.settings.visible_pages[6] || self.settings.minimal || self.notification_bell().is_some(){return vec![];}
         self.quota.config.pinned_indices()
     }
-    /// 常驻胶囊里每个额度槽的实际宽度：图标右侧跟数字的账号需要额外占位。
+    /// 常驻胶囊第二页：当天耗费。没有采样、或当天还没消耗时返回 None，槽位停在额度页。
+    fn quota_today_pill(&self,id:&str)->Option<String>{
+        let summary=self.quota.usage.summary(id,chrono::Local::now().date_naive())?;
+        (summary.today>0.0).then(||crate::tr!("今 −{}", "−{} today";summary.pill(summary.today)))
+    }
+    /// 悬停提示里的今日与近 7 天用量。
+    fn quota_today_line(&self,id:&str)->Option<String>{
+        let summary=self.quota.usage.summary(id,chrono::Local::now().date_naive())?;
+        Some(crate::tr!("今日 {} · 近 7 天 {}", "Today {} · Last 7 days {}";summary.text(summary.today),summary.text(summary.week)))
+    }
+    /// 常驻胶囊里每个额度槽的实际宽度：按额度页与今日页里较宽的一页预留，轮播时不跳动。
     pub(crate) fn quota_balance_layout(&self,ctx:&egui::Context)->Vec<(usize,f32)>{
         self.quota_bar_indices().iter().enumerate().filter_map(|(position,index)|{
             let account=&self.quota.config.accounts[*index];
-            let extra=if let Some(text)=self.quota.tail_text(&account.id){ctx.fonts(|fonts|fonts.layout_no_wrap(text,theme::font(theme::size::PILL_CLOCK,W::Bold),theme::WHITE).size().x).ceil()+6.0}
-                else if account.provider.balance()&&self.quota.balance_loading(&account.id){22.0}
-                else{return None;};
-            Some((position,extra))
+            let mut widest=0.0f32;let mut any=false;
+            for text in [self.quota.tail_text(&account.id),self.quota_today_pill(&account.id)].into_iter().flatten(){
+                let width=ctx.fonts(|fonts|fonts.layout_no_wrap(text,theme::font(theme::size::PILL_CLOCK,W::Bold),theme::WHITE).size().x).ceil();
+                widest=widest.max(width);any=true;
+            }
+            if !any{
+                return (account.provider.balance()&&self.quota.balance_loading(&account.id)).then_some((position,22.0));
+            }
+            Some((position,widest+6.0))
         }).collect()
     }
     pub(crate) fn draw_quota_bar(&mut self,c:&Card,cx:f32,layout:&crate::bar_layout::Layout){
         let indices=self.quota_bar_indices();let mut chosen=None;
+        let roll=roll_state(self.t);
+        let rotating=indices.iter().any(|index|self.quota_today_pill(&self.quota.config.accounts[*index].id).is_some());
         for (position,i)in indices.iter().enumerate(){
             let alpha=layout.pet_clearance(crate::bar_layout::quota_slot(position));
             let faded=c.faded(alpha);let faded=if alpha<0.8{faded.ghost()}else{faded};let c=&faded;
@@ -555,30 +572,39 @@ impl App {
                     if let Some(text)=self.quota.balance_text(&a.id){
                         let wallet=snapshot.and_then(|s|s.wallet.as_ref());
                         let color=if stale{theme::GRAY}else if wallet.is_some_and(|w|!w.available||w.primary().total<=0.0){Color32::from_rgb(255,166,77)}else{theme::WHITE};
-                        c.text(icon_x+18.0,21.0,&text,theme::size::PILL_CLOCK,W::Bold,color,H::Left);
+                        let pages=(Some(text),self.quota_today_pill(&a.id));
+                        roll_text(c,icon_x+18.0,21.0,&pages,roll,theme::size::PILL_CLOCK,W::Bold,color);
                     }else if loading{
                         let active=(self.t*3.0) as usize%3;
                         for dot in 0..3{c.circle(icon_x+20.0+dot as f32*5.0,15.0,1.65,theme::GRAY.gamma_multiply(if dot==active{1.0}else{0.35}));}
                         c.ui.ctx().request_repaint_after(std::time::Duration::from_millis(160));
                     }
                 }
-                if c.hit(x-(27.0+extra)/2.0,1.0,27.0+extra,28.0,("quota-pin",&a.id)).clicked(){chosen=Some(a.id.clone());}continue;
+                let tip=match(self.quota.balance_text(&a.id),self.quota_today_line(&a.id)){(Some(balance),Some(today))=>format!("{} · {}\n{balance}\n{today}",a.provider.display_name(),a.alias),(Some(balance),None)=>format!("{} · {}\n{balance}",a.provider.display_name(),a.alias),_=>a.provider.display_name().to_owned()};
+                if bar_tooltip(c.hit(x-(27.0+extra)/2.0,1.0,27.0+extra,28.0,("quota-pin",&a.id)),tip).clicked(){chosen=Some(a.id.clone());}continue;
             }
             // 有具体点数的额度（如 Kiro）在环右侧跟一段剩余点数，与余额类的排布一致。
             let extra=(layout.widths[crate::bar_layout::quota_slot(position)]-27.0).max(0.0);
             let x=if extra>0.0{x-extra/2.0}else{x};
             ring(c,a,snapshot,x,15.0,27.0,accent_colors(&self.quota.config,a));
-            if extra>0.0{let stale=self.quota.stale.contains_key(&a.id);if let Some(text)=self.quota.tail_text(&a.id){c.text(x+15.5,21.0,&text,theme::size::PILL_CLOCK,W::Bold,if stale{theme::GRAY}else{theme::WHITE},H::Left);}}
+            if extra>0.0{
+                let stale=self.quota.stale.contains_key(&a.id);
+                let pages=(self.quota.tail_text(&a.id),self.quota_today_pill(&a.id));
+                roll_text(c,x+15.5,21.0,&pages,roll,theme::size::PILL_CLOCK,W::Bold,if stale{theme::GRAY}else{theme::WHITE});
+            }
             let mut same=self.quota.config.accounts.iter().filter(|other|other.provider==a.provider && other.enabled);
             if same.clone().count()>1{let n=same.position(|other|other.id==a.id).unwrap_or(0)+1;c.circle(x+10.0,24.0,4.5,Color32::from_gray(225));c.text(x+10.0,26.8,&n.to_string(),6.5,W::Bold,Color32::BLACK,H::Center);}
             let summary=self.quota_ring_summary(a,snapshot);
-            if bar_tooltip(c.hit(x-14.0,1.0,28.0+extra,28.0,("quota-pin",&a.id)),format!("{} · {}\n{}",a.provider.display_name(),a.alias,summary)).clicked(){chosen=Some(a.id.clone());}
+            let detail=match self.quota_today_line(&a.id){Some(today)=>format!("{summary}\n{today}"),None=>summary};
+            if bar_tooltip(c.hit(x-14.0,1.0,28.0+extra,28.0,("quota-pin",&a.id)),format!("{} · {}\n{}",a.provider.display_name(),a.alias,detail)).clicked(){chosen=Some(a.id.clone());}
         }
         if let Some(id)=chosen{
             #[cfg(feature = "sdk-js")]
             {self.quota.selected_plugin=None;}
             self.quota.config.selected=id;self.quota.config.save();self.show_page(6);
         }
+        // 只在需要换页或正在滑动时排队重绘，停住的一页不额外唤醒。
+        if rotating{let wait=roll_wait(self.t);c.ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait));}
     }
     pub(crate) fn page_quota(&mut self,c:&Card,header:&Card){
         if header.hit(303.0,8.0,32.0,21.0,"quota-refresh").on_hover_text(crate::tr!("刷新额度", "Refresh quota")).clicked(){
@@ -1192,6 +1218,45 @@ impl App {
         self.quota=State::default();let reset=chrono::Utc::now().timestamp()+8200;
         for(i,(provider,alias))in [(Provider::Codex,"个人"),(Provider::Codex,"工作"),(Provider::Claude,"Claude")].into_iter().enumerate(){let id=format!("demo-{i}");self.quota.config.accounts.push(Account{id:id.clone(),provider,alias:alias.into(),source:format!("demo-{i}.json").into(),slot:None,enabled:true,pinned:mode=="multi" || i==0});let payload=if provider==Provider::Codex{json!({"plan_type":if i==0{"pro"}else{"plus"},"rate_limit":{"primary_window":if mode=="single" && i==0{serde_json::Value::Null}else{json!({"used_percent":28+i*15,"limit_window_seconds":18000,"reset_at":reset})},"secondary_window":{"used_percent":56,"limit_window_seconds":604800,"reset_at":reset+200000}}})}else{json!({"five_hour":{"utilization":45,"resets_at":"2030-01-01T12:00:00Z"},"seven_day":{"utilization":27}})};self.quota.rows.insert(id,quota::parse(provider,&payload));}
         self.quota.config.selected="demo-0".into();self.show_page(6);if self.settings_open{self.settings_tab=11;}
+    }
+}
+
+/// 常驻胶囊的轮播节拍：先停一会儿额度页，再滑到今日页，来回各一次。
+const ROLL_HOLD:f64=7.0;
+const ROLL_SLIDE:f64=0.5;
+const ROLL_CYCLE:f64=(ROLL_HOLD+ROLL_SLIDE)*2.0;
+fn roll_state(t:f64)->(usize,usize,f32){
+    let p=t%ROLL_CYCLE;
+    if p<ROLL_HOLD{(0,0,0.0)}
+    else if p<ROLL_HOLD+ROLL_SLIDE{(0,1,crate::anim::smoothstep(0.0,1.0,((p-ROLL_HOLD)/ROLL_SLIDE) as f32))}
+    else if p<ROLL_HOLD*2.0+ROLL_SLIDE{(1,1,1.0)}
+    else{(1,0,1.0-crate::anim::smoothstep(0.0,1.0,((p-ROLL_HOLD*2.0-ROLL_SLIDE)/ROLL_SLIDE) as f32))}
+}
+fn roll_wait(t:f64)->f64{
+    let p=t%ROLL_CYCLE;
+    let wait=if p<ROLL_HOLD{ROLL_HOLD-p}
+        else if p<ROLL_HOLD+ROLL_SLIDE{0.016}
+        else if p<ROLL_HOLD*2.0+ROLL_SLIDE{ROLL_HOLD*2.0+ROLL_SLIDE-p}
+        else{0.016};
+    wait.max(0.016)
+}
+/// 上下轮播：上一页向上淡出，下一页从下方升入；只有一页时直接画。
+fn roll_text(c:&Card,x:f32,baseline:f32,pages:&(Option<String>,Option<String>),roll:(usize,usize,f32),size:f32,weight:W,color:Color32){
+    let (from,to,k)=roll;
+    let page=|index:usize|if index==0{pages.0.as_deref()}else{pages.1.as_deref()};
+    match (page(from),page(to)){
+        (None,None)=>{}
+        (Some(text),None)|(None,Some(text))=>{c.text(x,baseline,text,size,weight,color,H::Left);}
+        (Some(from),Some(to))=>{
+            if k<=0.001{c.text(x,baseline,from,size,weight,color,H::Left);}
+            else if k>=0.999{c.text(x,baseline,to,size,weight,color,H::Left);}
+            else{
+                // 先送走上一页再接入下一页，两段文字不在同一位置糊在一起。
+                let out=(1.0-k/0.62).clamp(0.0,1.0);let enter=((k-0.38)/0.62).clamp(0.0,1.0);
+                if out>0.004{c.faded(out).text(x,baseline-9.0*(1.0-out),from,size,weight,color,H::Left);}
+                if enter>0.004{c.faded(enter).text(x,baseline+5.0*(1.0-enter),to,size,weight,color,H::Left);}
+            }
+        }
     }
 }
 

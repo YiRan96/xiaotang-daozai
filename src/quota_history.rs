@@ -63,6 +63,17 @@ impl Summary {
         })
     }
     pub(crate) fn text(&self,value:f64)->String{text(value,&self.unit)}
+    /// 常驻胶囊里的紧凑写法：省掉长单位，金额保留符号，量级大了取整。
+    pub(crate) fn pill(&self,value:f64)->String{
+        let short=|value:f64|if value>=100.0{format!("{value:.0}")}else if value>=10.0{format!("{value:.1}")}else{format!("{value:.2}")};
+        match self.unit.as_str(){
+            "%"=>format!("{value:.0}%"),
+            "¥"|"$"=>format!("{}{}",self.unit,short(value)),
+            "积分"|"点"=>short(value),
+            other if other.len()==3=>format!("{:.2}",value),
+            _=>short(value),
+        }
+    }
 }
 
 impl Default for History {

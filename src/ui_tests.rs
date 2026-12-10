@@ -4031,6 +4031,36 @@ fn kiro_logo_and_point_details_fit_the_card(){
 }
 
 #[test]
+fn resident_bar_rolls_between_balance_and_todays_spend(){
+    use crate::quota::{Event,Snapshot,workbuddy::Credits};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();h.app.settings.pet=false;
+    let id=h.app.quota.config.connect_workbuddy("fixture".into(),"WorkBuddy".into());
+    let account=h.app.quota.config.accounts[0].clone();
+    let day=chrono::Local::now().date_naive();
+    let at=|hour:u32|chrono::DateTime::from_timestamp(day.and_hms_opt(hour,0,0).unwrap().and_utc().timestamp(),0).unwrap().with_timezone(&chrono::Local);
+    let snapshot=|remaining:f64|Snapshot{at:at(10).timestamp(),credits:Some(Credits{remaining,packages:vec![]}),..Default::default()};
+    h.app.quota.usage.record(&account,&snapshot(822.0),at(9));
+    h.app.quota.usage.record(&account,&snapshot(820.81),at(10));
+    h.app.quota_event(Event{id:id.clone(),result:Ok(snapshot(820.81))});
+    let alpha=|h:&H,want:&str|h.shapes.iter().find_map(|shape|match &shape.shape{
+        egui::Shape::Text(text)if text.galley.text()==want=>Some(text.fallback_color.a()),
+        _=>None,
+    });
+    h.t=2.0;h.frame(vec![]);
+    let extra=h.app.quota_balance_layout(&h.ctx).iter().find(|(position,_)|*position==0).map(|(_,extra)|*extra).unwrap();
+    assert_eq!(alpha(&h,"820"),Some(255),"第一页显示剩余余额");
+    assert_eq!(alpha(&h,"今 −1.19"),None,"额度页不应同时显示今日数字");
+    h.t=9.0;h.frame(vec![]);
+    assert_eq!(alpha(&h,"今 −1.19"),Some(255),"第二页换成当天耗费");
+    assert_eq!(alpha(&h,"820"),None,"今日页不应同时显示余额");
+    h.t=14.75;h.frame(vec![]);
+    let both=alpha(&h,"820").zip(alpha(&h,"今 −1.19"));
+    assert!(matches!(both,Some((a,b))if a>0&&a<255&&b>0&&b<255),"换页时两页应同时处于半透明滑动中：{both:?}");
+    assert_eq!(h.app.quota_balance_layout(&h.ctx).iter().find(|(position,_)|*position==0).map(|(_,extra)|*extra),Some(extra),"轮播不能改变槽位宽度");
+}
+
+#[test]
 fn kiro_credits_follow_the_ring_on_the_resident_bar(){
     use crate::quota::{Amount,Event,Provider,Snapshot,Window};
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
@@ -9892,6 +9922,56 @@ fn quota_usage_preview(){
 
 /// 运行：设置 DAOZAI_USAGE_PREVIEW_DIR 后执行 `cargo test quota_usage_settings_preview -- --ignored`。
 /// 运行：设置 DAOZAI_USAGE_PREVIEW_DIR 后执行 `cargo test quota_usage_balance_preview -- --ignored`。
+/// 运行：设置 DAOZAI_USAGE_PREVIEW_DIR 后执行 `cargo test quota_usage_roll_preview -- --ignored`。
+#[test]
+#[ignore="按需导出常驻胶囊轮播的画面：DAOZAI_USAGE_PREVIEW_DIR=目录"]
+fn quota_usage_roll_preview(){
+    use crate::quota::{Event,Provider,Snapshot,Window,workbuddy::Credits};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_USAGE_PREVIEW_DIR").expect("需指定预览目录"));std::fs::create_dir_all(&dest).unwrap();
+    let day=chrono::Local::now().date_naive();
+    let at=|hour:u32|chrono::DateTime::from_timestamp(day.and_hms_opt(hour,0,0).unwrap().and_utc().timestamp(),0).unwrap().with_timezone(&chrono::Local);
+    let ppp=2.0;let(w,hgt)=(crate::app::CANVAS_W,WIN_H);
+    let mut raster=feature_raster();
+    let mut shoot=|h:&mut H,t:f64,name:&str|{
+        h.t=t;
+        for _ in 0..3{
+            h.t+=1.0/60.0;
+            let env=Env{t:h.t,clock:"09:41:00".into(),today:"2026-12-10".into(),date:"12月10日 周四".into(),bt_ready:true,..Default::default()};
+            let raw=egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(w,hgt))),time:Some(h.t),focused:true,
+                viewports:std::iter::once((egui::ViewportId::ROOT,egui::ViewportInfo{native_pixels_per_point:Some(ppp),..Default::default()})).collect(),..Default::default()};
+            let app=&mut h.app;
+            let output=h.ctx.run(raw,|ctx|{egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx,|ui|{let win=Rect::from_min_size(ui.max_rect().min,Vec2::new(WIN_W,WIN_H));app.frame(ui,win,&env);});});
+            raster.update_textures(&output.textures_delta);
+            raster.buf.fill([0.18,0.21,0.28,1.0]);
+            raster.draw(&h.ctx.tessellate(output.shapes,output.pixels_per_point),output.pixels_per_point);
+            raster.free_textures(&output.textures_delta);
+        }
+        let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);
+        image::RgbaImage::from_raw((w*ppp) as u32,(hgt*ppp) as u32,rgba).unwrap().save(dest.join(format!("{name}.png"))).unwrap();
+    };
+    // 余额类：图标后面轮播「剩余积分」与「今日耗费」。
+    let mut balance=H::new();balance.app.settings.pet=false;
+    let id=balance.app.quota.config.connect_workbuddy("fixture".into(),"WorkBuddy".into());
+    let account=balance.app.quota.config.accounts[0].clone();
+    let snapshot=|remaining:f64|Snapshot{at:at(10).timestamp(),credits:Some(Credits{remaining,packages:vec![]}),..Default::default()};
+    balance.app.quota.usage.record(&account,&snapshot(822.0),at(9));
+    balance.app.quota.usage.record(&account,&snapshot(820.81),at(10));
+    balance.app.quota_event(Event{id,result:Ok(snapshot(820.81))});
+    shoot(&mut balance,2.0,"bar-quota");
+    shoot(&mut balance,9.0,"bar-today");
+    // 订阅类：环后面轮播「剩余点数」与「今日百分点」。
+    let mut ring=H::new();ring.app.settings.pet=false;
+    ring.app.quota.config.accounts.push(crate::quota::Account{id:"preview-ring".into(),provider:Provider::Codex,alias:"Codex".into(),source:"preview-ring.json".into(),slot:None,enabled:true,pinned:true});
+    let account=ring.app.quota.config.accounts[0].clone();
+    let windows=|remaining:f32|Snapshot{at:at(10).timestamp(),windows:vec![Window{label:"本周".into(),seconds:Some(604800),remaining,reset:None,amount:None}],..Default::default()};
+    ring.app.quota.usage.record(&account,&windows(56.0),at(8));
+    ring.app.quota.usage.record(&account,&windows(44.0),at(9));
+    ring.app.quota_event(Event{id:account.id.clone(),result:Ok(windows(44.0))});
+    shoot(&mut ring,2.0,"bar-ring-quota");
+    shoot(&mut ring,9.0,"bar-ring-today");
+}
+
 #[test]
 #[ignore="按需导出余额类账号的每日耗费画面：DAOZAI_USAGE_PREVIEW_DIR=目录"]
 fn quota_usage_balance_preview(){
