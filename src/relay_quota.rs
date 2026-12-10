@@ -74,7 +74,7 @@ impl Amount {
             || matches!(self.scope,Scope::Unknown) && self.label=="计费额度" && self.unit=="站点单位"
                 && self.used.is_some_and(|n|n.is_finite() && n>=0.0) && self.limit!=Some(100_000_000.0)
     }
-    fn displayable(&self)->bool{
+    pub(super) fn displayable(&self)->bool{
         !self.unlimited&&self.remaining.is_some_and(f64::is_finite)&&match self.scope{
             Scope::Account|Scope::Reported=>true,_ if self.percent_limit()=>self.limit.is_some_and(|n|n.is_finite()&&n>0.0),_=>false,
         }

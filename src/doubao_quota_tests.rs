@@ -191,6 +191,8 @@ fn http_errors_redirects_and_limits_are_bounded_and_private() {
 }
 
 fn with_data_dir(run: impl FnOnce()) {
+    // 其他测试也会通过 DAOZAI_DATA_DIR 换数据目录，这里必须和它们串行，否则读到别人的临时目录。
+    let _guard = crate::ui_tests::ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let root = std::env::temp_dir().canonicalize().unwrap();
     let dir = root.join(format!("daozai-doubao-tests-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     fs::create_dir(&dir).unwrap();

@@ -2,7 +2,7 @@
 use super::{Account,Snapshot,Window};
 use ring::digest;
 use serde_json::{json,Value};
-use std::{fs,path::{Path,PathBuf}};
+use std::{collections::BTreeMap,fs,path::{Path,PathBuf}};
 
 #[path="claude_usage_cache.rs"]
 mod desktop_cache;
@@ -31,6 +31,8 @@ fn read_json(path:&Path)->Result<Value,String>{
     serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw)).map_err(|_|"Claude 本地用量记录暂不可读，等待客户端更新".into())
 }
 fn slot(owner:&str,org:&str)->String{digest::digest(&digest::SHA256,format!("{owner}|{org}").as_bytes()).as_ref().iter().map(|b|format!("{b:02x}")).collect()}
+#[cfg(test)]
+pub(super) fn account_slot(owner:&str,org:&str)->String{slot(owner,org)}
 fn desktop_identity(path:&Path)->Result<(String,i64),String>{
     // 只反序列化账号标识，忽略同文件中的加密登录缓存。
     #[derive(serde::Deserialize)]
@@ -113,6 +115,33 @@ pub(super) fn fetch(account:&Account)->Result<Snapshot,String>{
 }
 pub(super) fn code_path()->PathBuf{
     std::env::var_os("CLAUDE_CONFIG_DIR").filter(|s|!s.is_empty()).map(PathBuf::from).unwrap_or_else(||std::env::var_os("USERPROFILE").or_else(||std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default().join(".claude")).join(CODE_USAGE)
+}
+/// 桌面版自带的用量历史里，本账号周额度的每日增量（已用百分点）。只用于回填岛仔的历史账本。
+pub(super) fn weekly_history(path:&Path,account:&Account,now:i64)->Result<Vec<(String,f64)>,String>{
+    let path=local_source(path);
+    if !is_desktop(&path){return Err("只有 Claude 桌面版带本地用量历史".into());}
+    let bound=account.slot.as_deref().filter(|slot|!slot.is_empty()).ok_or("账号还没有完成本地核验")?;
+    let (owner,_)=desktop_identity(&path)?;
+    let data=read_json(&path.with_file_name(HISTORY))?;
+    if data["version"].as_u64()!=Some(2){return Err("本地记录缺少账号归属".into());}
+    let oldest=now-super::history::KEEP_DAYS*86400;
+    let mut samples:Vec<(i64,f64)>=data["samples"].as_array().into_iter().flatten().filter_map(|sample|{
+        let at=sample["t"].as_i64().filter(|at|*at>0&&*at/1000<=now+60&&*at/1000>=oldest)?;
+        let org=sample["org"].as_str().filter(|org|!org.is_empty())?;
+        if slot(&owner,org)!=bound{return None;}
+        let used=sample["u"]["sd"].as_f64().filter(|used|used.is_finite()&&(0.0..=100.0).contains(used))?;
+        Some((at,used))
+    }).collect();
+    samples.sort_by_key(|(at,_)|*at);
+    let mut days:BTreeMap<String,f64>=BTreeMap::new();let mut previous=None;
+    for (at,used) in samples{
+        let delta=match previous{None=>0.0,Some(prev)=>if used>=prev{used-prev}else{used}};
+        previous=Some(used);
+        if delta<=0.0{continue;}
+        let date=chrono::DateTime::from_timestamp(at/1000,0).map(|at|at.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string());
+        if let Some(date)=date{*days.entry(date).or_insert(0.0)+=delta.min(100.0);}
+    }
+    Ok(days.into_iter().collect())
 }
 pub(super) fn install_code_collector(path:&Path)->Result<(),String>{
     code_identity(path)?;let dir=path.parent().ok_or("未找到 Claude Code 目录")?;let settings_path=dir.join("settings.json");

@@ -14,6 +14,8 @@ fn claude_local_notice()->&'static str {
 pub(crate) struct State {
     cache_path:Option<std::path::PathBuf>,
     pub config:Config,pub rows:HashMap<String,Result<Snapshot,String>>,pub busy:HashSet<String>,
+    /// 每日耗费账本，和快照缓存放在同一目录。
+    pub usage:quota::history::History,
     #[cfg(feature = "sdk-js")]
     selected_plugin: Option<(String, String)>,
     pub provider:Provider,pub alias:String,pub source:String,pub note:String,
@@ -45,7 +47,7 @@ impl State {
     }
 
     fn restore(config:Config,path:std::path::PathBuf)->Self {
-        let mut state=Self{config,cache_path:Some(path.clone()),..Default::default()};
+        let mut state=Self{config,usage:quota::history::History::load(&history_file(&path)),cache_path:Some(path.clone()),..Default::default()};
         let cache:serde_json::Value=std::fs::read(path).ok()
             .and_then(|raw|serde_json::from_slice(&raw).ok()).unwrap_or_default();
         for a in &state.config.accounts {
@@ -57,7 +59,21 @@ impl State {
             state.rows.insert(a.id.clone(),Ok(snapshot));
             state.stale.insert(a.id.clone(),crate::tr!("上次记录，等待刷新", "Last record · waiting to refresh").into());
         }
+        // Claude 桌面版自带用量历史，先回填，其他账号从本次安装开始累积。
+        let now=chrono::Local::now();
+        if state.config.accounts.iter().any(|a|a.provider==Provider::Claude&&state.usage.backfill_claude(a,now)){state.save_usage();}
         state
+    }
+
+    fn usage_path(&self)->Option<std::path::PathBuf>{self.cache_path.as_deref().map(history_file)}
+    fn save_usage(&self){
+        if let Some(path)=self.usage_path(){self.usage.save(&path);}
+    }
+    /// 每次额度刷新成功后记一笔账；只有内容变化才落盘。
+    fn record_usage(&mut self,id:&str){
+        let Some(account)=self.config.accounts.iter().find(|a|a.id==id).cloned()else{return;};
+        let Some(Ok(snapshot))=self.rows.get(id).cloned()else{return;};
+        if self.usage.record(&account,&snapshot,chrono::Local::now()){self.save_usage();}
     }
 
     fn save_snapshots(&self){
@@ -104,14 +120,15 @@ impl State {
                 self.stale.insert(event.id,error.clone());return;
             }
         }
-        let success=event.result.is_ok();
+        let success=event.result.is_ok();let recorded=event.id.clone();
         let old_local_record=self.config.accounts.iter().any(|a|a.id==event.id&&a.provider==Provider::Claude)&&event.result.as_ref().is_ok_and(|s|chrono::Utc::now().timestamp()-s.at>1800);
         self.stale.remove(&event.id);
         if old_local_record{self.stale.insert(event.id.clone(),crate::tr!("本地记录较旧，等待 Claude 更新", "Local record is old. Waiting for Claude to update.").into());}
         self.rows.insert(event.id,event.result);
-        if success{self.save_snapshots();}
+        if success{self.save_snapshots();self.record_usage(&recorded);}
     }
 }
+fn history_file(cache:&std::path::Path)->std::path::PathBuf{cache.with_file_name("ai-quota-history.json")}
 fn accent_color(accent:Accent,provider:Provider)->Color32{
     if accent==Accent::Brand&&provider==Provider::DeepSeek{return Color32::from_rgb(77,107,254);}
     let accent=if accent==Accent::Brand{match provider{Provider::Codex|Provider::OpenCodeGo|Provider::Kiro=>Accent::Violet,Provider::Claude=>Accent::Orange,Provider::Kimi=>Accent::Blue,Provider::GrokBot=>Accent::Green,Provider::Gemini=>Accent::Cyan,Provider::ZCode|Provider::Glm|Provider::Doubao=>Accent::Blue,Provider::WorkBuddy=>Accent::Green,Provider::DeepSeek=>Accent::Blue,Provider::MiniMax=>Accent::Pink,_=>Accent::Cyan}}else{accent};
@@ -675,6 +692,7 @@ impl App {
                 c.text(125.0,107.0,&credits.full(),23.0,W::Semibold,theme::WHITE,H::Left);
                 let detail=if let Some(reason)=self.quota.stale.get(&a.id){reason.clone()}else{credits.packages.iter().map(|(label,n)|format!("{label} {n}")).collect::<Vec<_>>().join(" · ")};c.text(125.0,131.0,&c.fit(&detail,10.0,W::Regular,225.0),10.0,W::Regular,theme::GRAY,H::Left);
             }else{let text=result.and_then(|r|r.as_ref().err()).map(String::as_str).unwrap_or(crate::tr!("正在查询积分…", "Checking credits…"));for(i,line)in c.wrap(text,11.0,W::Regular,226.0,3).iter().enumerate(){c.text(125.0,92.0+i as f32*17.0,line,11.0,W::Regular,theme::GRAY,H::Left);}}
+            usage_spark(c,&self.quota,&a.id,300.0,70.0,55.0,9.0,colors[0]);
             return;
         }
         if a.provider==Provider::DeepSeek{
@@ -691,6 +709,7 @@ impl App {
                     }
                 }
             }else{let text=if self.quota.busy.contains(&a.id){crate::tr!("正在更新余额…", "Updating balance…")}else{result.and_then(|r|r.as_ref().err()).map(String::as_str).unwrap_or(crate::tr!("等待更新余额", "Waiting for balance"))};for (i,line) in c.wrap(text,11.0,W::Regular,226.0,3).iter().enumerate(){c.text(125.0,92.0+i as f32*17.0,line,11.0,W::Regular,theme::GRAY,H::Left);}}
+            usage_spark(c,&self.quota,&a.id,300.0,70.0,55.0,9.0,colors[0]);
             return;
         }
         if a.provider.relay(){
@@ -780,6 +799,7 @@ impl App {
         ring(c,a,snapshot,103.0,105.0,70.0,colors);
         let raw_plan=snapshot.map(|s|s.plan.as_str()).unwrap_or_default();let plan=match raw_plan{"pro"|"prolite"|"pro_lite"=>"Pro","plus"=>"Plus","free"=>"Free","team"|"business"=>"Business","enterprise"=>"Enterprise",other=>other};let label=if a.provider==Provider::Claude{crate::tr!("Claude · 本地记录", "Claude · Local record").into()}else if plan.is_empty(){a.provider.display_name().to_owned()}else{format!("{} · {}",a.provider.display_name(),plan)};
         c.text(157.0,64.0,&c.fit(&label,12.0,W::Semibold,145.0),12.0,W::Semibold,theme::WHITE,H::Left);
+        usage_spark(c,&self.quota,&a.id,300.0,70.0,55.0,9.0,colors[0]);
         if let Some(s)=snapshot{
             let windows=s.rings();let now=chrono::Local::now();
             if windows.len()==1{
@@ -821,13 +841,13 @@ impl App {
             let mut candidate=self.quota.config.clone();candidate.accounts.retain(|a|a.id!=id);candidate.colors.remove(id);candidate.relay_icons.remove(id);
             if candidate.selected==id{candidate.selected=candidate.accounts.iter().find(|a|a.enabled).map(|a|a.id.clone()).unwrap_or_default();}
             if let Err(error)=candidate.save_checked(){self.quota.note=error;return;}
-            self.quota.config=candidate;self.quota.rows.remove(id);self.quota.stale.remove(id);self.quota.busy.remove(id);self.quota.save_snapshots();
+            self.quota.config=candidate;self.quota.rows.remove(id);self.quota.stale.remove(id);self.quota.busy.remove(id);self.quota.save_snapshots();self.quota.usage.forget(id);self.quota.save_usage();
             #[cfg(feature = "sdk-js")]
             self.plugins.revoke_removed_quota_account(id);
             self.quota.note=match if a.provider==Provider::Doubao{quota::doubao::forget(&a)}else{quota::api::cleanup_pending(&self.quota.config)}{Ok(())=>crate::tr!("账号已移除", "Account removed").into(),Err(error)=>error};return;
         }
         if let Some(a)=self.quota.config.accounts.iter().find(|a|a.id==id){match a.provider{Provider::GrokBot=>quota::grok::forget(a),Provider::Gemini=>quota::gemini::forget(a),Provider::DeepSeek=>quota::deepseek::forget(a),Provider::WorkBuddy=>quota::workbuddy::forget(a),_=>{}}}
-        self.quota.config.accounts.retain(|a|a.id!=id);self.quota.config.colors.remove(id);self.quota.rows.remove(id);self.quota.stale.remove(id);self.quota.busy.remove(id);self.quota.save_snapshots();
+        self.quota.config.accounts.retain(|a|a.id!=id);self.quota.config.colors.remove(id);self.quota.rows.remove(id);self.quota.stale.remove(id);self.quota.busy.remove(id);self.quota.save_snapshots();self.quota.usage.forget(id);self.quota.save_usage();
         #[cfg(feature = "sdk-js")]
         self.plugins.revoke_removed_quota_account(id);
         if self.quota.config.selected==id{self.quota.config.selected=self.quota.config.accounts.first().map(|a|a.id.clone()).unwrap_or_default();}
@@ -914,6 +934,7 @@ impl App {
                             });}});
                         }
                     }
+                    usage_stats(ui,&self.quota,&a,accent_colors(&self.quota.config,&a)[0]);
                     if a.provider==Provider::ZCode{ui.add(egui::Label::new(quota::ZCODE_RECONNECT).wrap());}
                     else if !a.enabled{ui.label(egui::RichText::new(crate::tr!("已暂停监控", "Monitoring paused")).size(11.0).color(ui.visuals().weak_text_color()));}
                     else if let Some(error)=error{ui.add(egui::Label::new(egui::RichText::new(error).size(11.0).color(crate::settings_theme::color(ui.ctx(),Color32::from_rgb(231,175,108),Color32::from_rgb(151,94,28)))).wrap());}
@@ -1171,9 +1192,150 @@ impl App {
     }
 }
 
+/// 卡片右上角的 30 天迷你走势。返回 false 表示还没有采样，调用方保留原来的表头文字。
+fn usage_spark(c:&Card,state:&State,id:&str,x:f32,y:f32,width:f32,height:f32,color:Color32)->bool{
+    let Some(summary)=state.usage.summary(id,chrono::Local::now().date_naive())else{return false;};
+    usage_trend(c,x,y,width,height,&summary.points,color);
+    c.hit(x-2.0,y-3.0,width+4.0,height+6.0,("quota-usage",&id)).on_hover_text(usage_tooltip(&summary));
+    true
+}
+
+/// 卡片上的走势用连成一片的面积（每个点一根无间隙细柱），小尺寸下比柱状图更容易读。
+fn usage_trend(c:&Card,x:f32,y:f32,width:f32,height:f32,points:&[(String,f64)],color:Color32){
+    if points.is_empty()||width<=1.0{return;}
+    let peak=points.iter().map(|(_,value)|*value).fold(0.0f64,f64::max);
+    let slot=width/points.len() as f32;
+    for (index,(_,value)) in points.iter().enumerate(){
+        let today=index+1==points.len();
+        let filled=if peak>0.0{((value/peak) as f32*height).max(1.0)}else{1.0};
+        let color=if today{color}else{color.gamma_multiply(0.55)};
+        c.fill(x+index as f32*slot,y+height-filled,slot+0.6,filled,0.0,color);
+    }
+}
+
+fn usage_tooltip(summary:&quota::history::Summary)->String{
+    let peak=summary.peak().map(|(date,value)|format!("\n{} {} {}",crate::tr!("最高", "Peak"),summary.text(value),date)).unwrap_or_default();
+    crate::tr!("今日 {}\n近 7 天 {}\n近 30 天 {}{peak}", "Today {}\nLast 7 days {}\nLast 30 days {}{peak}";
+        summary.text(summary.today),summary.text(summary.week),summary.text(summary.month))
+}
+
+/// 设置页的「用量统计」：今日 / 近 7 天 / 近 30 天 + 30 天柱状图。
+fn usage_stats(ui:&mut egui::Ui,state:&State,account:&Account,color:Color32){
+    ui.separator();
+    ui.horizontal_wrapped(|ui|{
+        ui.label(egui::RichText::new(crate::tr!("用量统计", "Usage")).size(12.0).strong());
+        ui.label(egui::RichText::new(crate::tr!("按岛仔本机采样累计", "Accumulated from local samples")).size(10.5).color(ui.visuals().weak_text_color()));
+    });
+    let Some(summary)=state.usage.summary(&account.id,chrono::Local::now().date_naive())else{
+        ui.label(egui::RichText::new(crate::tr!("还没有采样数据，刷新几次额度后自动累积", "No samples yet. Numbers build up as quota refreshes.")).size(11.5).color(ui.visuals().weak_text_color()));
+        return;
+    };
+    let cell=((ui.available_width()-16.0)/3.0).max(60.0);
+    ui.horizontal(|ui|{
+        ui.spacing_mut().item_spacing.x=8.0;
+        for (label,value) in [(crate::tr!("今日", "Today"),summary.today),(crate::tr!("近 7 天", "Last 7 days"),summary.week),(crate::tr!("近 30 天", "Last 30 days"),summary.month)]{
+            ui.allocate_ui_with_layout(egui::vec2(cell,38.0),egui::Layout::top_down(egui::Align::Min),|ui|{
+                ui.label(egui::RichText::new(label).size(10.5).color(ui.visuals().weak_text_color()));
+                ui.label(egui::RichText::new(summary.text(value)).size(16.0).strong());
+            });
+        }
+    });
+    let width=ui.available_width().max(120.0);
+    let (rect,response)=ui.allocate_exact_size(egui::vec2(width,56.0),egui::Sense::hover());
+    let track=ui.visuals().weak_text_color().gamma_multiply(0.18);
+    let painter=ui.painter();
+    painter.rect_filled(egui::Rect::from_min_size(egui::pos2(rect.left(),rect.bottom()-3.0),egui::vec2(rect.width(),1.0)),0.0,track);
+    let slot=rect.width()/summary.points.len() as f32;
+    let peak=summary.points.iter().map(|(_,value)|*value).fold(0.0f64,f64::max);
+    let height=rect.height()-14.0;
+    for (index,(_,value)) in summary.points.iter().enumerate(){
+        let today=index+1==summary.points.len();
+        let filled=if peak>0.0{((value/peak) as f32*height).max(1.0)}else{1.0};
+        let bar=(slot-2.0).max(1.0);
+        let bar_color=if today{color}else{color.gamma_multiply(0.5)};
+        let x=rect.left()+index as f32*slot;
+        painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x,rect.bottom()-3.0-filled),egui::vec2(bar,filled)),1.0,bar_color);
+    }
+    let labels=ui.painter().layout_no_wrap(summary.points.first().map(|(date,_)|date.clone()).unwrap_or_default(),egui::FontId::proportional(9.5),ui.visuals().weak_text_color());
+    let start=egui::pos2(rect.left(),rect.bottom());
+    let end=ui.painter().layout_no_wrap(crate::tr!("今天", "Today").to_string(),egui::FontId::proportional(9.5),ui.visuals().weak_text_color());
+    ui.painter().galley(start,labels,ui.visuals().weak_text_color());
+    ui.painter().galley(egui::pos2(rect.right()-end.size().x,rect.bottom()),end,ui.visuals().weak_text_color());
+    let tooltip=match summary.peak(){
+        Some((date,value))=>crate::tr!("近 30 天每日耗费\n今日 {}\n最高 {} {}", "Daily spend, last 30 days\nToday {}\nPeak {} {}";summary.text(summary.today),summary.text(value),date),
+        None=>crate::tr!("近 30 天每日耗费", "Daily spend, last 30 days").into(),
+    };
+    response.on_hover_text(tooltip);
+    ui.label(egui::RichText::new(if summary.unit=="%"{crate::tr!("订阅类按额度使用率折算，不是账单金额", "Subscriptions are measured in quota used, not billed money")}else{crate::tr!("按各服务返回的额度单位累计", "Totals follow the unit each service reports")}).size(10.0).color(ui.visuals().weak_text_color()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn collect_text(shape:&egui::Shape,out:&mut Vec<String>){
+        match shape{
+            egui::Shape::Text(text)=>out.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes)=>for shape in shapes{collect_text(shape,out)},
+            _=>{}
+        }
+    }
+
+    #[test]
+    fn snapshots_are_recorded_as_daily_usage_and_survive_restart(){
+        let dir=std::env::temp_dir().join(format!("daozai-usage-state-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();let cache=dir.join("ai-quota-cache.json");
+        let id="codex-usage".to_string();
+        let mut config=Config::default();config.accounts.push(Account{id:id.clone(),provider:Provider::Codex,alias:"测试".into(),source:"fixture.json".into(),slot:None,enabled:true,pinned:true});
+        let window=|used:f32|Snapshot{at:chrono::Utc::now().timestamp(),windows:vec![quota::Window{label:"本周".into(),seconds:Some(604800),remaining:100.0-used,reset:None,amount:None}],..Default::default()};
+        let mut state=State::restore(config.clone(),cache.clone());
+        state.receive(quota::Event{id:id.clone(),result:Ok(window(20.0))});
+        state.receive(quota::Event{id:id.clone(),result:Ok(window(35.0))});
+        let today=chrono::Local::now().date_naive();
+        let summary=state.usage.summary(&id,today).expect("刷新成功后应当有当天用量");
+        assert!((summary.today-15.0).abs()<1e-6,"只统计增量，不是已用总量");
+        assert!(dir.join("ai-quota-history.json").is_file(),"账本要和快照缓存一起落盘");
+        let restored=State::restore(config,cache);
+        assert!((restored.usage.summary(&id,today).unwrap().today-15.0).abs()<1e-6,"重启后仍应读回当天用量");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn usage_sections_render_with_and_without_samples(){
+        let ctx=egui::Context::default();
+        let mut state=State::default();
+        let account=Account{id:"acc".into(),provider:Provider::Codex,alias:"测试".into(),source:"fixture.json".into(),slot:None,enabled:true,pinned:true};
+        state.config.accounts.push(account.clone());
+        let _=ctx.run(egui::RawInput::default(),|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                usage_stats(ui,&state,&account,Color32::from_rgb(142,67,255));
+                let c=Card::new(ui,egui::Pos2::ZERO,ui.max_rect());
+                assert!(!usage_spark(&c,&state,"acc",300.0,70.0,55.0,9.0,Color32::from_rgb(142,67,255)),"没有采样时不画走势");
+            });
+        });
+        let now=chrono::Local::now();
+        let snapshot=|used:f32,minutes:i64|Snapshot{at:now.timestamp()-minutes*60,windows:vec![quota::Window{label:"本周".into(),seconds:Some(604800),remaining:100.0-used,reset:None,amount:None}],..Default::default()};
+        state.usage.record(&account,&snapshot(20.0,360),now-chrono::Duration::minutes(360));
+        state.usage.record(&account,&snapshot(45.0,180),now-chrono::Duration::minutes(180));
+        let accent=Color32::from_rgb(142,67,255);
+        let filled=ctx.run(egui::RawInput::default(),|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                usage_stats(ui,&state,&account,accent);
+                let c=Card::new(ui,egui::Pos2::ZERO,ui.max_rect());
+                assert!(usage_spark(&c,&state,"acc",300.0,70.0,55.0,9.0,accent),"有数据时应画出迷你走势");
+            });
+        });
+        let painted=ctx.tessellate(filled.shapes.clone(),1.0).into_iter().any(|primitive|match primitive.primitive{
+            egui::epaint::Primitive::Mesh(mesh)=>mesh.vertices.iter().any(|vertex|vertex.color==accent),
+            _=>false,
+        });
+        assert!(painted,"走势柱应使用账号配色绘制");
+        let mut texts=Vec::new();
+        for clipped in &filled.shapes{collect_text(&clipped.shape,&mut texts);}
+        for label in ["用量统计",crate::tr!("今日", "Today"),crate::tr!("近 7 天", "Last 7 days"),crate::tr!("近 30 天", "Last 30 days")]{
+            assert!(texts.iter().any(|text|text==label),"用量统计应显示 {label}：{texts:?}");
+        }
+    }
 
     #[test]
     fn quota_double_ring_gap_stays_constant_when_one_ring_is_full_or_empty() {

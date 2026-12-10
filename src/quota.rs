@@ -10,6 +10,8 @@ pub(crate) mod gemini;
 pub(crate) mod doubao;
 #[path="claude_quota.rs"]
 mod claude;
+#[path="quota_history.rs"]
+pub(crate) mod history;
 #[path="workbuddy_quota.rs"]
 pub(crate) mod workbuddy;
 #[path="deepseek_quota.rs"]
