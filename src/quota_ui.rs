@@ -529,7 +529,8 @@ impl App {
     /// 常驻胶囊第二页：当天耗费。没有采样、或当天还没消耗时返回 None，槽位停在额度页。
     fn quota_today_pill(&self,id:&str)->Option<String>{
         let summary=self.quota.usage.summary(id,chrono::Local::now().date_naive())?;
-        (summary.today>0.0).then(||crate::tr!("今 −{}", "−{} today";summary.pill(summary.today)))
+        // 只给数字：负号表示当天消耗，不加「今日」之类的前缀。
+        (summary.today>0.0).then(||format!("−{}",summary.pill(summary.today)))
     }
     /// 悬停提示里的今日与近 7 天用量。
     fn quota_today_line(&self,id:&str)->Option<String>{

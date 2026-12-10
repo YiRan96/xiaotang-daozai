@@ -4050,12 +4050,12 @@ fn resident_bar_rolls_between_balance_and_todays_spend(){
     h.t=2.0;h.frame(vec![]);
     let extra=h.app.quota_balance_layout(&h.ctx).iter().find(|(position,_)|*position==0).map(|(_,extra)|*extra).unwrap();
     assert_eq!(alpha(&h,"820"),Some(255),"第一页显示剩余余额");
-    assert_eq!(alpha(&h,"今 −1.19"),None,"额度页不应同时显示今日数字");
+    assert_eq!(alpha(&h,"−1.19"),None,"额度页不应同时显示今日数字");
     h.t=9.0;h.frame(vec![]);
-    assert_eq!(alpha(&h,"今 −1.19"),Some(255),"第二页换成当天耗费");
+    assert_eq!(alpha(&h,"−1.19"),Some(255),"第二页换成当天耗费");
     assert_eq!(alpha(&h,"820"),None,"今日页不应同时显示余额");
     h.t=14.75;h.frame(vec![]);
-    let both=alpha(&h,"820").zip(alpha(&h,"今 −1.19"));
+    let both=alpha(&h,"820").zip(alpha(&h,"−1.19"));
     assert!(matches!(both,Some((a,b))if a>0&&a<255&&b>0&&b<255),"换页时两页应同时处于半透明滑动中：{both:?}");
     assert_eq!(h.app.quota_balance_layout(&h.ctx).iter().find(|(position,_)|*position==0).map(|(_,extra)|*extra),Some(extra),"轮播不能改变槽位宽度");
 }
