@@ -9891,6 +9891,44 @@ fn quota_usage_preview(){
 }
 
 /// 运行：设置 DAOZAI_USAGE_PREVIEW_DIR 后执行 `cargo test quota_usage_settings_preview -- --ignored`。
+/// 运行：设置 DAOZAI_USAGE_PREVIEW_DIR 后执行 `cargo test quota_usage_balance_preview -- --ignored`。
+#[test]
+#[ignore="按需导出余额类账号的每日耗费画面：DAOZAI_USAGE_PREVIEW_DIR=目录"]
+fn quota_usage_balance_preview(){
+    use crate::quota::{Snapshot,deepseek::{Balance,Wallet},workbuddy::Credits};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_USAGE_PREVIEW_DIR").expect("需指定预览目录"));std::fs::create_dir_all(&dest).unwrap();
+    let today=chrono::Local::now().date_naive();
+    let at=|offset:i64,hour:u32|chrono::DateTime::from_timestamp(today.and_hms_opt(0,0,0).unwrap().and_utc().timestamp()-offset*86400+hour as i64*3600,0).unwrap().with_timezone(&chrono::Local);
+    for kind in ["workbuddy","deepseek"]{
+        let mut h=H::new();h.app.settings.show_page_shortcuts=false;
+        let (id,rest,start,spend)=if kind=="workbuddy"{
+            let id=h.app.quota.config.connect_workbuddy("fixture".into(),"WorkBuddy".into());
+            let credits=|remaining:f64|Snapshot{credits:Some(Credits{remaining,packages:vec![("月度积分".into(),(remaining*0.86).round()),("加购积分".into(),(remaining*0.14).round())]}),..Default::default()};
+            (id,Box::new(credits) as Box<dyn Fn(f64)->Snapshot>,3460.0f64,40.0f64)
+        }else{
+            let id=h.app.quota.config.connect_deepseek("fixture".into(),"DeepSeek".into());
+            let wallet=|total:f64|Snapshot{wallet:Some(Wallet{available:true,balances:vec![Balance{currency:"CNY".into(),total,granted:2.0,topped_up:total-2.0}]}),..Default::default()};
+            (id,Box::new(wallet) as Box<dyn Fn(f64)->Snapshot>,200.0f64,2.4f64)
+        };
+        h.app.quota.config.selected=id.clone();
+        let account=h.app.quota.config.accounts.iter().find(|a|a.id==id).unwrap().clone();
+        let mut balance=start;
+        for offset in (0..30).rev(){
+            let day=today-chrono::Duration::days(offset);
+            let weekend=chrono::Datelike::weekday(&day).num_days_from_monday()>=5;
+            let amount=spend*(if weekend{1.4}else{0.8})+(offset%4) as f64*spend*0.15;
+            h.app.quota.usage.record(&account,&rest(balance),at(offset,8));
+            balance-=amount;
+            h.app.quota.usage.record(&account,&rest(balance),at(offset,20));
+        }
+        h.app.quota_event(crate::quota::Event{id,result:Ok(Snapshot{at:chrono::Utc::now().timestamp(),..rest(balance)})});
+        h.app.show_page(6);
+        let mut raster=feature_raster();
+        shoot_feature(&mut h,&mut raster,&dest,&format!("quota-usage-{kind}"),90,Some(H::local(200.0,120.0)),"2026-12-10");
+    }
+}
+
 #[test]
 #[ignore="按需导出额度设置页用量统计的实际画面：DAOZAI_USAGE_PREVIEW_DIR=目录"]
 fn quota_usage_settings_preview(){

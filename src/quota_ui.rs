@@ -692,7 +692,7 @@ impl App {
                 c.text(125.0,107.0,&credits.full(),23.0,W::Semibold,theme::WHITE,H::Left);
                 let detail=if let Some(reason)=self.quota.stale.get(&a.id){reason.clone()}else{credits.packages.iter().map(|(label,n)|format!("{label} {n}")).collect::<Vec<_>>().join(" · ")};c.text(125.0,131.0,&c.fit(&detail,10.0,W::Regular,225.0),10.0,W::Regular,theme::GRAY,H::Left);
             }else{let text=result.and_then(|r|r.as_ref().err()).map(String::as_str).unwrap_or(crate::tr!("正在查询积分…", "Checking credits…"));for(i,line)in c.wrap(text,11.0,W::Regular,226.0,3).iter().enumerate(){c.text(125.0,92.0+i as f32*17.0,line,11.0,W::Regular,theme::GRAY,H::Left);}}
-            usage_spark(c,&self.quota,&a.id,300.0,70.0,55.0,9.0,colors[0]);
+            usage_spark(c,&self.quota,&a.id,250.0,94.0,105.0,10.0,colors[0]);
             return;
         }
         if a.provider==Provider::DeepSeek{
@@ -709,7 +709,7 @@ impl App {
                     }
                 }
             }else{let text=if self.quota.busy.contains(&a.id){crate::tr!("正在更新余额…", "Updating balance…")}else{result.and_then(|r|r.as_ref().err()).map(String::as_str).unwrap_or(crate::tr!("等待更新余额", "Waiting for balance"))};for (i,line) in c.wrap(text,11.0,W::Regular,226.0,3).iter().enumerate(){c.text(125.0,92.0+i as f32*17.0,line,11.0,W::Regular,theme::GRAY,H::Left);}}
-            usage_spark(c,&self.quota,&a.id,300.0,70.0,55.0,9.0,colors[0]);
+            usage_spark(c,&self.quota,&a.id,250.0,128.0,105.0,10.0,colors[0]);
             return;
         }
         if a.provider.relay(){
