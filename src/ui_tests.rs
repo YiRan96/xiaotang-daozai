@@ -838,6 +838,20 @@ fn top_bar_modes_preserve_legacy_settings_and_save_the_selected_display_mode(){
 }
 
 #[test]
+fn bottom_over_taskbar_defaults_off_and_round_trips(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let _h=H::new();
+    use crate::model::Settings;
+    let path=crate::model::config_dir().join("settings.txt");std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path,"dock=bottom\n").unwrap();
+    assert!(!Settings::load().bottom_over_taskbar,"旧配置默认停在任务栏上沿");
+    std::fs::write(&path,"dock=bottom\nbottom_over_taskbar=1\n").unwrap();
+    let mut settings=Settings::load();
+    assert!(settings.bottom_over_taskbar);
+    settings.bottom_over_taskbar=false;settings.save();
+    assert!(!Settings::load().bottom_over_taskbar,"关闭后立即保存");
+}
+
+#[test]
 fn top_bar_settings_switch_modes_and_respect_the_master_switch(){
     fn draw(h:&mut H,events:Vec<egui::Event>,raster:&mut crate::preview_raster::Raster)->egui::FullOutput {
         h.t+=0.1;let time=h.t;
@@ -1854,6 +1868,44 @@ fn bottom_dock_drag_snaps_at_taskbar_top_before_cursor_enters_taskbar() {
     assert_eq!(h.app.settings.dock,Dock::Bottom);
     island_drag_frame(&mut h,work,1.0,Some(end),Some(false));
     assert_eq!(crate::model::Settings::load().dock,Dock::Bottom);
+}
+
+#[test]
+fn collapsed_island_top_strip_starts_a_drag_without_opening_first(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let bounds=crate::display_layout::Bounds{left:0,top:0,right:1920,bottom:1080};
+    let mut h=H::new();
+    assert!(!h.app.open);
+    let start=Pos2::new(960.0,12.0);
+    // 命中测试使用上一帧的控件列表：先让岛体在光标下撑几帧，再按下拖动。
+    for _ in 0..4 {island_drag_frame(&mut h,bounds,1.0,Some(start),None);}
+    island_drag_frame(&mut h,bounds,1.0,Some(start),Some(true));
+    island_drag_frame(&mut h,bounds,1.0,Some(start+Vec2::new(40.0,0.0)),None);
+    assert!(h.app.dragging_position(),"收起状态按住顶部横拖应直接进入移动");
+    // 居中起点先被回吸带住；拖出 CD 阈值后位置参数才跟随。
+    island_drag_frame(&mut h,bounds,1.0,Some(start+Vec2::new(120.0,0.0)),None);
+    assert!(h.app.settings.island_offset>0,"拖动应同步位置参数");
+    island_drag_frame(&mut h,bounds,1.0,Some(start+Vec2::new(120.0,0.0)),Some(false));
+    let offset=h.app.settings.island_offset;
+    assert_eq!(crate::model::Settings::load().island_offset,offset,"松手后保存位置");
+}
+
+#[test]
+fn bottom_dock_bottom_edge_starts_a_drag_after_opening(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let bounds=crate::display_layout::Bounds{left:0,top:0,right:1920,bottom:1080};
+    let mut h=H::new();
+    h.app.settings.dock=crate::model::Dock::Bottom;
+    h.app.settings.save();
+    // 指针停在岛体下沿空白处（避开页码豆），悬停展开后仍在同一条边上。
+    let start=Pos2::new(1010.0,1070.0);
+    for _ in 0..60 {island_drag_frame(&mut h,bounds,1.0,Some(start),None);}
+    assert!(h.app.open,"底部停靠悬停下沿应展开");
+    island_drag_frame(&mut h,bounds,1.0,Some(start),Some(true));
+    island_drag_frame(&mut h,bounds,1.0,Some(start+Vec2::new(40.0,0.0)),None);
+    assert!(h.app.dragging_position(),"展开后按住下沿空白处应能直接拖动");
+    island_drag_frame(&mut h,bounds,1.0,Some(start+Vec2::new(120.0,0.0)),None);
+    assert!(h.app.settings.island_offset>0,"拖动应同步位置参数");
 }
 
 #[test]

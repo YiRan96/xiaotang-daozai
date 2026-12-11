@@ -55,26 +55,28 @@ impl Display {
         if self.refresh_millihertz<=1000 {DEFAULT_INTERACTION_INTERVAL} else {Duration::from_secs_f64(1000.0/f64::from(self.refresh_millihertz))}
     }
 
-    /// 常显任务栏以本屏工作区为准。自动隐藏时，留出系统唤出热区。
-    pub fn bottom_edge(&self)->i32 {
-        let resting=self.resting_bottom_edge();
+    /// 底部停靠的落点。常显任务栏以本屏工作区为准；`over_taskbar` 时改用屏幕物理底边，
+    /// 岛体压在任务栏上方。自动隐藏时，留出系统唤出热区。
+    pub fn bottom_edge(&self,over_taskbar:bool)->i32 {
+        let resting=self.resting_bottom_edge(over_taskbar);
         #[cfg(windows)]
-        if self.auto_bottom!=0 {
+        if !over_taskbar && self.auto_bottom!=0 {
             return self.visible_bottom_bar_top(resting).unwrap_or(resting);
         }
         resting
     }
 
-    fn resting_bottom_edge(&self)->i32 {
-        if self.auto_bottom!=0 {self.bounds.bottom-(3.0*self.scale(1.0)).ceil() as i32}
+    fn resting_bottom_edge(&self,over_taskbar:bool)->i32 {
+        if over_taskbar {self.bounds.bottom}
+        else if self.auto_bottom!=0 {self.bounds.bottom-(3.0*self.scale(1.0)).ceil() as i32}
         else if self.work.bottom>self.bounds.top && self.work.bottom<=self.bounds.bottom {self.work.bottom}
         else {self.bounds.bottom}
     }
 
-    pub fn dock_bounds(&self,dock:crate::model::Dock,avoid_top_bar:bool)->Bounds {
+    pub fn dock_bounds(&self,dock:crate::model::Dock,avoid_top_bar:bool,over_taskbar:bool)->Bounds {
         let mut b=placement_bounds(self,avoid_top_bar);
         if dock==crate::model::Dock::Bottom {
-            b.bottom=self.bottom_edge();
+            b.bottom=self.bottom_edge(over_taskbar);
             if self.work.left>=b.left && self.work.right<=b.right && self.work.right>self.work.left {
                 b.left=self.work.left;
                 b.right=self.work.right;
@@ -104,7 +106,7 @@ impl Display {
 
     fn bottom_bar_overlaps(&self,bar:Bounds)->bool {
         self.auto_bottom!=0 && bar.left<self.bounds.right && bar.right>self.bounds.left &&
-            bar.top>=self.bounds.top && bar.bottom>=self.resting_bottom_edge() && bar.top<self.resting_bottom_edge()
+            bar.top>=self.bounds.top && bar.bottom>=self.resting_bottom_edge(false) && bar.top<self.resting_bottom_edge(false)
     }
     pub fn scale(&self,zoom:f32)->f32 {self.dpi as f32/96.0*zoom}
 }
@@ -365,9 +367,22 @@ mod bottom_dock_tests {
         let bounds=Bounds{left:0,top:0,right:2560,bottom:1440};
         let display=screen(bounds,Bounds{bottom:1368,..bounds},0);
         for scale in [1.0,1.5,2.0] {
-            let b=display.dock_bounds(Dock::Bottom,false);
+            let b=display.dock_bounds(Dock::Bottom,false,false);
             let (_,y)=horizontal_origin(b,Dock::Bottom,scale,0.8).unwrap();
             assert_eq!(y+(crate::app::WIN_H*scale).round() as i32,1368);
+        }
+    }
+
+    #[test]
+    fn over_taskbar_uses_the_physical_bottom_with_taskbars_shown_or_hidden() {
+        let bounds=Bounds{left:0,top:0,right:2560,bottom:1440};
+        for (work,auto_bottom) in [(Bounds{bottom:1368,..bounds},0),(Bounds{bottom:1438,..bounds},1)] {
+            let display=screen(bounds,work,auto_bottom);
+            for scale in [1.0,1.5,2.0] {
+                let b=display.dock_bounds(Dock::Bottom,false,true);
+                let (_,y)=horizontal_origin(b,Dock::Bottom,scale,0.8).unwrap();
+                assert_eq!(y+(crate::app::WIN_H*scale).round() as i32,1440,"岛体底边贴屏幕物理底边");
+            }
         }
     }
 
@@ -375,7 +390,7 @@ mod bottom_dock_tests {
     fn autohide_reserves_trigger_strip_and_detects_partial_reveal() {
         let bounds=Bounds{left:0,top:0,right:2560,bottom:1440};
         let display=screen(bounds,Bounds{bottom:1438,..bounds},1);
-        let edge=display.resting_bottom_edge();
+        let edge=display.resting_bottom_edge(false);
         assert_eq!(edge,1435);
         for (top,overlap) in [(1438,false),(edge,false),(edge-1,true),(1368,true),(1438,false)] {
             assert_eq!(display.bottom_bar_overlaps(Bounds{top,bottom:top+72,..bounds}),overlap);
@@ -396,7 +411,7 @@ mod bottom_dock_tests {
             let display=screen(b,b,hwnd.0 as usize);
             let _=ShowWindow(hwnd,SW_SHOWNOACTIVATE);
             let anchor=||{
-                let bounds=display.dock_bounds(Dock::Bottom,false);
+                let bounds=display.dock_bounds(Dock::Bottom,false,false);
                 let (_,y)=horizontal_origin(bounds,Dock::Bottom,1.5,0.0).unwrap();
                 y+(crate::app::WIN_H*1.5).round() as i32
             };
@@ -417,8 +432,8 @@ mod bottom_dock_tests {
         let bounds=Bounds{left:-1920,top:-1080,right:0,bottom:0};
         let secondary=screen(bounds,bounds,0);
         let primary=screen(Bounds{left:0,top:0,right:2560,bottom:1440},Bounds{left:0,top:0,right:2560,bottom:1368},0);
-        assert_eq!(primary.bottom_edge(),1368);
-        let b=secondary.dock_bounds(Dock::Bottom,true);
+        assert_eq!(primary.bottom_edge(false),1368);
+        let b=secondary.dock_bounds(Dock::Bottom,true,false);
         assert_eq!(b,bounds);
         let (x,y)=horizontal_origin(b,Dock::Bottom,1.5,0.0).unwrap();
         assert_eq!(y,-(crate::app::WIN_H*1.5).round() as i32);
