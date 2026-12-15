@@ -1293,7 +1293,7 @@ fn usage_stats(ui:&mut egui::Ui,state:&State,account:&Account,color:Color32){
     ui.separator();
     ui.horizontal_wrapped(|ui|{
         ui.label(egui::RichText::new(crate::tr!("用量统计", "Usage")).size(12.0).strong());
-        ui.label(egui::RichText::new(crate::tr!("按岛仔本机采样累计", "Accumulated from local samples")).size(10.5).color(ui.visuals().weak_text_color()));
+        ui.label(egui::RichText::new(crate::tr!("按每天首次采样为基准换算", "Measured from the first sample each day")).size(10.5).color(ui.visuals().weak_text_color()));
     });
     let Some(summary)=state.usage.summary(&account.id,chrono::Local::now().date_naive())else{
         ui.label(egui::RichText::new(crate::tr!("还没有采样数据，刷新几次额度后自动累积", "No samples yet. Numbers build up as quota refreshes.")).size(11.5).color(ui.visuals().weak_text_color()));

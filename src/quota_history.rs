@@ -1,8 +1,8 @@
 //! AI 额度的每日耗费统计。
 //!
-//! 各服务只返回「当前剩余」，没有历史接口，所以这里在每次刷新成功时把读数折算成增量记账：
-//! 百分比型记「消耗了多少个百分点」，数值型（余额/点数/中转账单）记「用掉多少单位」。
-//! 只使用岛仔本机采样，不向任何服务端查询历史，也不回显凭据。
+//! 各服务只返回「当前剩余」，没有历史接口，所以这里把每天第一次刷新成功的读数记作当天起点，
+//! 当天耗费由当前读数减去当天起点得出；跨天后用新一天的起点结算前一天，历史跟着滚动。
+//! 百分比型是百分点，数值型是金额或点数。只使用岛仔本机采样，不向任何服务端查询历史，也不回显凭据。
 use super::{Account,Provider,Snapshot};
 use chrono::{DateTime,Local,NaiveDate};
 use std::collections::BTreeMap;
@@ -12,8 +12,6 @@ use std::path::Path;
 pub(crate) const KEEP_DAYS:i64=90;
 /// 展示的窗口天数。
 pub(crate) const WINDOW_DAYS:i64=30;
-/// 相隔超过这个时长就不把差值算作当天耗费，避免关机多日后一次性堆到某一天。
-const MAX_GAP:i64=24*3600;
 /// 百分比窗口的满量程。
 const FULL_PERCENT:f64=100.0;
 /// 采样一次的最小变化，避免浮点噪声写成记录。
@@ -22,6 +20,15 @@ const VERSION:u32=1;
 
 /// 一条可以记账的读数。`value` 越大表示用得越多（百分比型是已用百分点，数值型是已用金额或点数）。
 struct Metric {key:String,value:f64,limit:Option<f64>,drain:bool}
+impl Metric {
+    /// 与当天起点相减得到当天耗费；读数回落视为周期重置，从当前读数起算。
+    fn delta(&self,start:f64)->f64{
+        let raw=if self.drain{(start-self.value).max(0.0)}
+            else if self.value>=start{self.value-start}
+            else{self.value};
+        self.limit.map_or(raw,|limit|raw.min(limit.max(0.0)))
+    }
+}
 
 #[derive(Clone,Debug,PartialEq,serde::Serialize,serde::Deserialize)]
 pub(crate) struct History {
@@ -37,6 +44,8 @@ pub(crate) struct Entry {
     #[serde(default)]marks:BTreeMap<String,Mark>,
     /// 本地日期（YYYY-MM-DD）→ 当天各指标的耗费。
     #[serde(default)]days:BTreeMap<String,Day>,
+    /// 本地日期（YYYY-MM-DD）→ 当天第一次采样记下的原始读数。
+    #[serde(default)]starts:BTreeMap<String,BTreeMap<String,f64>>,
 }
 #[derive(Clone,Copy,Debug,PartialEq,serde::Serialize,serde::Deserialize)]
 struct Mark {at:i64,value:f64}
@@ -99,34 +108,25 @@ impl History {
         if metrics.is_empty(){return false;}
         let entry=self.accounts.entry(account.id.clone()).or_default();
         entry.provider=account.provider.name().to_owned();
-        let mut changed=false;
-        for metric in metrics{
-            let delta=match entry.marks.get(&metric.key){
-                // 第一次采样只建立基线，不作为耗费。
-                None=>0.0,
-                Some(mark)=>{
-                    let gap=at-mark.at;
-                    if metric.drain{
-                        // 余额下降才是花费；充值会让读数变大，不能记成负数。
-                        if gap>MAX_GAP{0.0}else{(mark.value-metric.value).max(0.0)}
-                    }else if metric.value>=mark.value{
-                        metric.value-mark.value
-                    }else{
-                        // 周期重置后读数回弹，从 0 起算本期已经用掉的部分。
-                        metric.value
-                    }
-                }
-            };
-            let delta=metric.limit.map_or(delta,|limit|delta.min(limit.max(0.0)));
-            entry.marks.insert(metric.key.clone(),Mark{at,value:metric.value});
-            // 基线本身也要落盘，否则重启后会把下一次采样又当成第一次。
-            changed=true;
-            if delta>EPSILON{
-                *entry.days.entry(today.clone()).or_default().used.entry(metric.key).or_insert(0.0)+=delta;
+        let readings:BTreeMap<String,f64>=metrics.iter().map(|metric|(metric.key.clone(),metric.value)).collect();
+        if !entry.starts.contains_key(&today){
+            // 跨天后的第一次采样：先用新一天的起点结算昨天，再记下今天的起点。
+            let yesterday=(now.date_naive()-chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+            if let Some(start)=entry.starts.get(&yesterday).cloned(){
+                entry.write_day(&yesterday,&start,&metrics);
             }
+            entry.starts.insert(today.clone(),readings);
+            // 旧算法在当天留下的累计值不再沿用，当天从新起点重新计算。
+            entry.days.remove(&today);
+        }else if let Some(start)=entry.starts.get_mut(&today){
+            // 当天新出现的指标以当前读数为起点，避免第一次看到就记成整天消耗。
+            for (key,value) in &readings{start.entry(key.clone()).or_insert(*value);}
         }
+        let start=entry.starts.get(&today).cloned().unwrap_or_default();
+        entry.write_day(&today,&start,&metrics);
+        for metric in metrics{entry.marks.insert(metric.key.clone(),Mark{at,value:metric.value});}
         entry.prune(now.date_naive());
-        changed
+        true
     }
 
     /// 用 Claude 桌面版自带的用量历史回填，仅补没有实测记录的日子，避免与采样重复计数。
@@ -139,7 +139,7 @@ impl History {
         let mut changed=false;
         for (date,value) in rows{
             let key=weekly_key();
-            if entry.days.get(&date).is_some_and(|day|day.used.contains_key(&key)){continue;}
+            if entry.starts.contains_key(&date)||entry.days.get(&date).is_some_and(|day|day.used.contains_key(&key)){continue;}
             if value<=EPSILON{continue;}
             *entry.days.entry(date).or_default().used.entry(key).or_insert(0.0)+=value;
             changed=true;
@@ -168,9 +168,23 @@ impl History {
 }
 
 impl Entry {
+    /// 把某天各指标的耗费写成「当前读数与那天起点之差」，同一天重复写入时覆盖而不是累加。
+    fn write_day(&mut self,date:&str,start:&BTreeMap<String,f64>,metrics:&[Metric]){
+        for metric in metrics{
+            let Some(&start)=start.get(&metric.key)else{continue;};
+            let delta=metric.delta(start);
+            if delta>EPSILON{
+                *self.days.entry(date.to_owned()).or_default().used.entry(metric.key.clone()).or_insert(0.0)=delta;
+            }else if let Some(day)=self.days.get_mut(date){
+                day.used.remove(&metric.key);
+                if day.used.is_empty(){self.days.remove(date);}
+            }
+        }
+    }
     fn prune(&mut self,today:NaiveDate){
         let oldest=(today-chrono::Duration::days(KEEP_DAYS)).format("%Y-%m-%d").to_string();
         self.days.retain(|date,_|*date>=oldest);
+        self.starts.retain(|date,_|*date>=oldest);
     }
 }
 
@@ -255,10 +269,10 @@ mod tests {
     }
 
     #[test]
-    fn first_sample_is_a_baseline_and_later_samples_add_up(){
+    fn daily_usage_is_the_difference_from_the_first_sample_of_the_day(){
         let mut history=History::default();let account=account(Provider::Codex);
-        assert!(history.record(&account,&percent_snapshot(1,90.0),at(10,9,0)),"首次采样写入基线");
-        assert_eq!(used(&history,"acc-1","2026-12-10","p|本周|604800|%"),0.0,"建立基线不算耗费");
+        assert!(history.record(&account,&percent_snapshot(1,90.0),at(10,9,0)),"当天首次采样写入起点");
+        assert_eq!(used(&history,"acc-1","2026-12-10","p|本周|604800|%"),0.0,"起点本身不算耗费");
         assert!(history.record(&account,&percent_snapshot(2,84.0),at(10,9,3)));
         assert!(history.record(&account,&percent_snapshot(3,80.0),at(10,9,6)));
         assert!((used(&history,"acc-1","2026-12-10","p|本周|604800|%")-10.0).abs()<1e-6);
@@ -271,9 +285,9 @@ mod tests {
         history.record(&account,&percent_snapshot(2,10.0),at(10,9,3));
         // 周期重置：剩余回到 95%（本期已用 5%），再从 95% 掉到 60%。
         history.record(&account,&percent_snapshot(3,95.0),at(10,12,0));
+        assert!((used(&history,"acc-1","2026-12-10","p|本周|604800|%")-5.0).abs()<1e-6,"重置后从当前读数算起");
         history.record(&account,&percent_snapshot(4,60.0),at(10,12,3));
-        assert!((used(&history,"acc-1","2026-12-10","p|本周|604800|%")-50.0).abs()<1e-6,"10 + 5 + 35");
-        assert!(used(&history,"acc-1","2026-12-10","p|本周|604800|%")>0.0,"重置不能让当天耗费变成负数或被抹掉");
+        assert!((used(&history,"acc-1","2026-12-10","p|本周|604800|%")-40.0).abs()<1e-6,"从归零后的起点算到当前");
     }
 
     #[test]
@@ -284,19 +298,18 @@ mod tests {
         history.record(&account,&wallet(50.0),at(10,9,0));
         history.record(&account,&wallet(46.5),at(10,9,3));
         assert!((used(&history,"acc-1","2026-12-10","b|CNY|¥")-3.5).abs()<1e-6);
-        // 充值：余额变大，不能记成负数或抵消已有花费。
+        // 充值：当前余额高于当天起点，不记成负数或抵消已有花费。
         history.record(&account,&wallet(100.0),at(10,10,0));
-        history.record(&account,&wallet(99.0),at(10,10,3));
-        assert!((used(&history,"acc-1","2026-12-10","b|CNY|¥")-4.5).abs()<1e-6);
+        assert_eq!(used(&history,"acc-1","2026-12-10","b|CNY|¥"),0.0);
     }
 
     #[test]
-    fn a_long_gap_does_not_dump_everything_on_one_day(){
+    fn the_first_sample_of_a_new_day_starts_a_fresh_baseline(){
         use crate::quota::deepseek::{Balance,Wallet};
         let wallet=|total:f64|Snapshot{at:1,wallet:Some(Wallet{available:true,balances:vec![Balance{currency:"CNY".into(),total,granted:0.0,topped_up:total}]}),..Default::default()};
         let mut history=History::default();let account=account(Provider::DeepSeek);
         history.record(&account,&wallet(50.0),at(5,9,0));
-        // 关机三天后开机：差额无法归属到具体哪天，只更新基线。
+        // 关机三天后开机：当天首次读数作为当天起点，不把多日差额堆到当天。
         history.record(&account,&wallet(20.0),at(8,9,0));
         assert_eq!(used(&history,"acc-1","2026-12-08","b|CNY|¥"),0.0);
         history.record(&account,&wallet(18.0),at(8,9,3));
@@ -304,13 +317,31 @@ mod tests {
     }
 
     #[test]
-    fn usage_lands_on_the_local_day_it_was_sampled(){
+    fn the_day_turns_over_at_local_midnight(){
         let mut history=History::default();let account=account(Provider::Codex);
         history.record(&account,&percent_snapshot(1,80.0),at(10,23,50));
         history.record(&account,&percent_snapshot(2,70.0),at(10,23,55));
-        history.record(&account,&percent_snapshot(3,68.0),at(11,0,5));
         assert!((used(&history,"acc-1","2026-12-10","p|本周|604800|%")-10.0).abs()<1e-6);
-        assert!((used(&history,"acc-1","2026-12-11","p|本周|604800|%")-2.0).abs()<1e-6);
+        // 零点后的第一次采样是 11 日的起点，也顺手结算 10 日：10 日起点已用 20%，此刻已用 32%。
+        history.record(&account,&percent_snapshot(3,68.0),at(11,0,5));
+        assert_eq!(used(&history,"acc-1","2026-12-11","p|本周|604800|%"),0.0);
+        assert!((used(&history,"acc-1","2026-12-10","p|本周|604800|%")-12.0).abs()<1e-6);
+        history.record(&account,&percent_snapshot(4,60.0),at(11,0,10));
+        assert!((used(&history,"acc-1","2026-12-11","p|本周|604800|%")-8.0).abs()<1e-6);
+    }
+
+    #[test]
+    fn a_day_with_a_single_sample_is_settled_by_the_next_days_first_sample(){
+        let mut history=History::default();let account=account(Provider::Codex);
+        // 10 日只采样了一次，耗费无法当天算出；11 日第一次采样用两天起点之差补上。
+        history.record(&account,&percent_snapshot(1,90.0),at(10,9,0));
+        history.record(&account,&percent_snapshot(2,70.0),at(11,9,0));
+        assert!((used(&history,"acc-1","2026-12-10","p|本周|604800|%")-20.0).abs()<1e-6);
+        assert_eq!(used(&history,"acc-1","2026-12-11","p|本周|604800|%"),0.0);
+        // 断开一天没采样时，差值无法归属，不把多日消耗堆到有记录的那天。
+        history.record(&account,&percent_snapshot(3,50.0),at(13,9,0));
+        assert_eq!(used(&history,"acc-1","2026-12-12","p|本周|604800|%"),0.0);
+        assert_eq!(used(&history,"acc-1","2026-12-11","p|本周|604800|%"),0.0);
     }
 
     #[test]
