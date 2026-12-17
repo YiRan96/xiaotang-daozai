@@ -1285,7 +1285,7 @@ fn usage_spark(c:&Card,state:&State,id:&str,x:f32,y:f32,width:f32,height:f32,col
     let hovered=usage_hover_index(c.rect(x,y-3.0,width,height+6.0),pointer,summary.points.len());
     usage_trend(c,x,y,width,height,&summary.points,color,hovered);
     let tooltip=hovered.and_then(|index|usage_day_tooltip(&summary,index)).unwrap_or_else(||usage_tooltip(&summary));
-    c.hit(x-2.0,y-3.0,width+4.0,height+6.0,("quota-usage",&id)).on_hover_text(tooltip);
+    c.hit(x-2.0,y-3.0,width+4.0,height+6.0,("quota-usage",&id)).on_hover_text_at_pointer(tooltip);
     true
 }
 
@@ -1358,7 +1358,7 @@ fn usage_stats(ui:&mut egui::Ui,state:&State,account:&Account,color:Color32){
         Some((date,value))=>crate::tr!("近 30 天每日耗费\n今日 {}\n最高 {} {}", "Daily spend, last 30 days\nToday {}\nPeak {} {}";summary.text(summary.today),summary.text(value),date),
         None=>crate::tr!("近 30 天每日耗费", "Daily spend, last 30 days").into(),
     });
-    response.on_hover_text(tooltip);
+    response.on_hover_text_at_pointer(tooltip);
     ui.label(egui::RichText::new(if summary.unit=="%"{crate::tr!("订阅类按额度使用率折算，不是账单金额", "Subscriptions are measured in quota used, not billed money")}else{crate::tr!("按各服务返回的额度单位累计", "Totals follow the unit each service reports")}).size(10.0).color(ui.visuals().weak_text_color()));
 }
 
