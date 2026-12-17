@@ -1261,23 +1261,43 @@ fn roll_text(c:&Card,x:f32,baseline:f32,pages:&(Option<String>,Option<String>),r
     }
 }
 
+/// 指针落在哪一天上：按横向位置均分窗口，落在图外返回 None。
+fn usage_hover_index(rect:egui::Rect,pointer:Option<egui::Pos2>,count:usize)->Option<usize>{
+    let pointer=pointer?;
+    if count==0||!rect.contains(pointer){return None;}
+    Some((((pointer.x-rect.left())/rect.width()*count as f32).floor() as usize).min(count-1))
+}
+
+/// 某一天的具体耗费，悬停时用来替代汇总提示。
+fn usage_day_tooltip(summary:&quota::history::Summary,index:usize)->Option<String>{
+    let (date,value)=summary.points.get(index)?;
+    if index+1==summary.points.len(){
+        Some(crate::tr!("今日 {} · {}", "Today {} · {}";date,summary.text(*value)))
+    }else{
+        Some(format!("{date} · {}",summary.text(*value)))
+    }
+}
+
 /// 卡片右上角的 30 天迷你走势。返回 false 表示还没有采样，调用方保留原来的表头文字。
 fn usage_spark(c:&Card,state:&State,id:&str,x:f32,y:f32,width:f32,height:f32,color:Color32)->bool{
     let Some(summary)=state.usage.summary(id,chrono::Local::now().date_naive())else{return false;};
-    usage_trend(c,x,y,width,height,&summary.points,color);
-    c.hit(x-2.0,y-3.0,width+4.0,height+6.0,("quota-usage",&id)).on_hover_text(usage_tooltip(&summary));
+    let pointer=c.ui.ctx().pointer_hover_pos().map(|p|c.to_local(p));
+    let hovered=usage_hover_index(c.rect(x,y-3.0,width,height+6.0),pointer,summary.points.len());
+    usage_trend(c,x,y,width,height,&summary.points,color,hovered);
+    let tooltip=hovered.and_then(|index|usage_day_tooltip(&summary,index)).unwrap_or_else(||usage_tooltip(&summary));
+    c.hit(x-2.0,y-3.0,width+4.0,height+6.0,("quota-usage",&id)).on_hover_text(tooltip);
     true
 }
 
 /// 卡片上的走势用连成一片的面积（每个点一根无间隙细柱），小尺寸下比柱状图更容易读。
-fn usage_trend(c:&Card,x:f32,y:f32,width:f32,height:f32,points:&[(String,f64)],color:Color32){
+fn usage_trend(c:&Card,x:f32,y:f32,width:f32,height:f32,points:&[(String,f64)],color:Color32,hovered:Option<usize>){
     if points.is_empty()||width<=1.0{return;}
     let peak=points.iter().map(|(_,value)|*value).fold(0.0f64,f64::max);
     let slot=width/points.len() as f32;
     for (index,(_,value)) in points.iter().enumerate(){
         let today=index+1==points.len();
         let filled=if peak>0.0{((value/peak) as f32*height).max(1.0)}else{1.0};
-        let color=if today{color}else{color.gamma_multiply(0.55)};
+        let color=if today||hovered==Some(index){color}else{color.gamma_multiply(0.55)};
         c.fill(x+index as f32*slot,y+height-filled,slot+0.6,filled,0.0,color);
     }
 }
@@ -1312,6 +1332,7 @@ fn usage_stats(ui:&mut egui::Ui,state:&State,account:&Account,color:Color32){
     });
     let width=ui.available_width().max(120.0);
     let (rect,response)=ui.allocate_exact_size(egui::vec2(width,64.0),egui::Sense::hover());
+    let hovered=if response.hovered(){usage_hover_index(rect,ui.ctx().pointer_hover_pos(),summary.points.len())}else{None};
     // 柱子落在基线上，基线下方留给日期，避免和说明文字挤在一起。
     let baseline=rect.bottom()-16.0;
     let height=baseline-rect.top()-2.0;
@@ -1324,7 +1345,7 @@ fn usage_stats(ui:&mut egui::Ui,state:&State,account:&Account,color:Color32){
         let today=index+1==summary.points.len();
         let filled=if peak>0.0{((value/peak) as f32*height).max(1.0)}else{1.0};
         let bar=(slot-2.0).max(1.0);
-        let bar_color=if today{color}else{color.gamma_multiply(0.5)};
+        let bar_color=if today||hovered==Some(index){color}else{color.gamma_multiply(0.5)};
         let x=rect.left()+index as f32*slot;
         painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x,baseline-filled),egui::vec2(bar,filled)),1.0,bar_color);
     }
@@ -1333,10 +1354,10 @@ fn usage_stats(ui:&mut egui::Ui,state:&State,account:&Account,color:Color32){
         painter.text(egui::pos2(rect.left(),baseline+3.0),egui::Align2::LEFT_TOP,date.get(5..).unwrap_or(date),egui::FontId::proportional(9.5),weak);
     }
     painter.text(egui::pos2(rect.right(),baseline+3.0),egui::Align2::RIGHT_TOP,crate::tr!("今天", "Today"),egui::FontId::proportional(9.5),weak);
-    let tooltip=match summary.peak(){
+    let tooltip=hovered.and_then(|index|usage_day_tooltip(&summary,index)).unwrap_or_else(||match summary.peak(){
         Some((date,value))=>crate::tr!("近 30 天每日耗费\n今日 {}\n最高 {} {}", "Daily spend, last 30 days\nToday {}\nPeak {} {}";summary.text(summary.today),summary.text(value),date),
         None=>crate::tr!("近 30 天每日耗费", "Daily spend, last 30 days").into(),
-    };
+    });
     response.on_hover_text(tooltip);
     ui.label(egui::RichText::new(if summary.unit=="%"{crate::tr!("订阅类按额度使用率折算，不是账单金额", "Subscriptions are measured in quota used, not billed money")}else{crate::tr!("按各服务返回的额度单位累计", "Totals follow the unit each service reports")}).size(10.0).color(ui.visuals().weak_text_color()));
 }
@@ -1407,6 +1428,21 @@ mod tests {
         for label in ["用量统计",crate::tr!("今日", "Today"),crate::tr!("近 7 天", "Last 7 days"),crate::tr!("近 30 天", "Last 30 days")]{
             assert!(texts.iter().any(|text|text==label),"用量统计应显示 {label}：{texts:?}");
         }
+    }
+
+    #[test]
+    fn usage_chart_hover_maps_to_each_day(){
+        let rect=egui::Rect::from_min_size(egui::pos2(10.0,20.0),egui::vec2(300.0,64.0));
+        assert_eq!(usage_hover_index(rect,None,30),None,"没有指针时不命中");
+        assert_eq!(usage_hover_index(rect,Some(egui::pos2(9.0,30.0)),30),None,"图外不命中");
+        assert_eq!(usage_hover_index(rect,Some(egui::pos2(10.0,30.0)),30),Some(0));
+        assert_eq!(usage_hover_index(rect,Some(egui::pos2(309.99,30.0)),30),Some(29));
+        let summary=quota::history::Summary{key:"b|CNY|¥".into(),unit:"¥".into(),today:3.5,week:10.0,month:20.0,
+            points:(0..30).map(|i|(format!("2026-12-{:02}",i+1),if i==29{3.5}else if i==10{2.0}else{0.0})).collect()};
+        assert_eq!(usage_day_tooltip(&summary,10).as_deref(),Some("2026-12-11 · ¥2.00"));
+        let today=usage_day_tooltip(&summary,29).unwrap();
+        assert!(today.contains("2026-12-30")&&today.contains("¥3.50"),"今日提示带日期与金额：{today}");
+        assert!(usage_day_tooltip(&summary,30).is_none());
     }
 
     #[test]
